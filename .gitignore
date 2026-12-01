@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build output and test coverage
+dist/
+build/
+coverage/
+*.tsbuildinfo
+
+# Environment files (keep the examples)
+.env
+.env.*
+!.env.example
+
+# Firebase service account keys
+*firebase-adminsdk*.json
+serviceAccount*.json
+service-account*.json
+
+# Logs and OS / editor files
+*.log
+.DS_Store
+Thumbs.db

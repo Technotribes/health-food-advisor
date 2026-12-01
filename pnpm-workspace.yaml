@@ -1,0 +1,9 @@
+packages:
+  - backend
+  - mobile
+
+allowBuilds:
+  '@firebase/util': true
+  '@parcel/watcher': false
+  esbuild: true
+  protobufjs: true

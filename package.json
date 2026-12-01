@@ -1,0 +1,15 @@
+{
+  "name": "hfa-mvp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Health Food Advisor: backend API and mobile app",
+  "workspaces": [
+    "backend",
+    "mobile"
+  ],
+  "scripts": {
+    "dev:backend": "pnpm --filter @hfa/backend dev",
+    "build:backend": "pnpm --filter @hfa/backend build",
+    "test:backend": "pnpm --filter @hfa/backend test"
+  }
+}
