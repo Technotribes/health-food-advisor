@@ -160,6 +160,6 @@ did not modify database data or schema.
 | Pooled vs direct Neon endpoint for the API; the worker uses a direct connection (Spec v1.2: "Direct database connection (not pooled)") | `[Verify]`, spike 3 (V-05, V-07). Decide before ST1-007 / ST1-017 |
 | `SET LOCAL app.user_id` through the Neon pooler | `[Verify]`, spike 3. Implemented in ST1-007, not here |
 | Database roles (`app`, `worker`, `migrations`) | Defined in ST1-006 / ST1-007. Until then `DATABASE_URL` is a development credential; once roles exist it must be the least-privilege `app` role |
-| Migrations (`drizzle-kit`) and tables | ST1-003, ST1-004. Not installed or created here |
+| Migrations (`drizzle-kit`) and tables | Migration framework: ST1-003, see [database-migrations.md](database-migrations.md). Tables: ST1-004 |
 | Legacy Firebase initialisation in `src/index.ts` | Unchanged (AD-07). Removed in later tasks (`database-schema-mapping.md` Appendix A) |
 | `channel_binding=require` in Neon's default connection strings | The verified development URL includes it and the connection succeeds. Whether `pg` actually enforces channel binding has **not** been independently verified |

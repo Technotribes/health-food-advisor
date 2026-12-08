@@ -44,11 +44,12 @@ export const DATABASE_DEFAULTS = {
 } as const;
 
 const TLS_SSL_MODES = new Set(["require", "verify-ca", "verify-full"]);
-const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+export const LOCAL_HOSTS: ReadonlySet<string> = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 
-type Env = Readonly<Record<string, string | undefined>>;
+export type Env = Readonly<Record<string, string | undefined>>;
 
-const readInt = (
+/** Reads an optional whole-number setting; an out-of-range value is reported, not used. */
+export const readIntSetting = (
   source: Env,
   name: string,
   { min, max, fallback }: { min: number; max: number; fallback: number },
@@ -64,25 +65,72 @@ const readInt = (
   return value;
 };
 
-const parseUrl = (raw: string, problems: string[]): URL | null => {
+const parseUrl = (name: string, raw: string, problems: string[]): URL | null => {
   let url: URL;
   try {
     url = new URL(raw);
   } catch {
     // The URL constructor's own error repeats the input, so it is not reused.
-    problems.push("DATABASE_URL is not a valid URL");
+    problems.push(`${name} is not a valid URL`);
     return null;
   }
   if (url.protocol !== "postgres:" && url.protocol !== "postgresql:") {
-    problems.push("DATABASE_URL must start with postgres:// or postgresql://");
+    problems.push(`${name} must start with postgres:// or postgresql://`);
   }
-  if (!url.hostname) problems.push("DATABASE_URL must include a host");
-  if (!url.username) problems.push("DATABASE_URL must include a user name");
+  if (!url.hostname) problems.push(`${name} must include a host`);
+  if (!url.username) problems.push(`${name} must include a user name`);
   if (url.pathname.replace(/^\//, "") === "") {
-    problems.push("DATABASE_URL must include a database name");
+    problems.push(`${name} must include a database name`);
   }
   return url;
 };
+
+export interface ParsedConnectionUrl {
+  /** Full connection URL. Secret: never log it. */
+  raw: string;
+  url: URL;
+  /** Database name from the URL (not secret). */
+  database: string;
+  tls: boolean;
+}
+
+/**
+ * Reads and validates the connection URL in `source[name]`, adding one problem
+ * per issue. Messages name the variable, never its value. In production
+ * (`NODE_ENV=production`) the URL must request TLS and must not be local.
+ * Returns null when there is no usable URL.
+ */
+export function parseConnectionUrl(
+  source: Env,
+  name: string,
+  problems: string[],
+): ParsedConnectionUrl | null {
+  const isProduction = (source.NODE_ENV ?? "development") === "production";
+
+  const raw = source[name]?.trim();
+  if (!raw) {
+    problems.push(`${name} is required`);
+    return null;
+  }
+  const url = parseUrl(name, raw, problems);
+  if (!url) return null;
+
+  const sslMode = url.searchParams.get("sslmode") ?? undefined;
+  const tls = sslMode !== undefined && TLS_SSL_MODES.has(sslMode);
+
+  if (isProduction) {
+    if (!tls) {
+      problems.push(
+        `${name} must enable TLS in production (sslmode=verify-full, verify-ca or require)`,
+      );
+    }
+    if (LOCAL_HOSTS.has(url.hostname)) {
+      problems.push(`${name} must not point at a local database in production`);
+    }
+  }
+
+  return { raw, url, database: decodeURIComponent(url.pathname.replace(/^\//, "")), tls };
+}
 
 /**
  * Reads and validates the database settings. Throws `DatabaseConfigError`
@@ -93,44 +141,22 @@ const parseUrl = (raw: string, problems: string[]): URL | null => {
  */
 export function loadDatabaseConfig(source: Env = process.env): DatabaseConfig {
   const problems: string[] = [];
-  const isProduction = (source.NODE_ENV ?? "development") === "production";
-
-  const raw = source.DATABASE_URL?.trim();
-  let url: URL | null = null;
-  if (!raw) {
-    problems.push("DATABASE_URL is required");
-  } else {
-    url = parseUrl(raw, problems);
-  }
-
-  const sslMode = url?.searchParams.get("sslmode") ?? undefined;
-  const tls = sslMode !== undefined && TLS_SSL_MODES.has(sslMode);
-
-  if (url && isProduction) {
-    if (!tls) {
-      problems.push(
-        "DATABASE_URL must enable TLS in production (sslmode=verify-full, verify-ca or require)",
-      );
-    }
-    if (LOCAL_HOSTS.has(url.hostname)) {
-      problems.push("DATABASE_URL must not point at a local database in production");
-    }
-  }
+  const parsed = parseConnectionUrl(source, "DATABASE_URL", problems);
 
   const pool: DatabasePoolConfig = {
-    max: readInt(
+    max: readIntSetting(
       source,
       "DATABASE_POOL_MAX",
       { min: 1, max: 100, fallback: DATABASE_DEFAULTS.poolMax },
       problems,
     ),
-    connectionTimeoutMillis: readInt(
+    connectionTimeoutMillis: readIntSetting(
       source,
       "DATABASE_CONNECT_TIMEOUT_MS",
       { min: 1_000, max: 60_000, fallback: DATABASE_DEFAULTS.connectionTimeoutMillis },
       problems,
     ),
-    idleTimeoutMillis: readInt(
+    idleTimeoutMillis: readIntSetting(
       source,
       "DATABASE_IDLE_TIMEOUT_MS",
       { min: 1_000, max: 600_000, fallback: DATABASE_DEFAULTS.idleTimeoutMillis },
@@ -138,14 +164,14 @@ export function loadDatabaseConfig(source: Env = process.env): DatabaseConfig {
     ),
   };
 
-  if (problems.length > 0 || !raw || !url) {
+  if (problems.length > 0 || !parsed) {
     throw new DatabaseConfigError(problems);
   }
 
   return {
-    connectionString: raw,
-    database: decodeURIComponent(url.pathname.replace(/^\//, "")),
-    tls,
+    connectionString: parsed.raw,
+    database: parsed.database,
+    tls: parsed.tls,
     pool,
     applicationName: DATABASE_DEFAULTS.applicationName,
   };

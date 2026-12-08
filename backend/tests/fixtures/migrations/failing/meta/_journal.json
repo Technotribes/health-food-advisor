@@ -1,0 +1,9 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    { "idx": 0, "version": "7", "when": 1796083200000, "tag": "20261201000000_create_test_schema", "breakpoints": true },
+    { "idx": 1, "version": "7", "when": 1796083260000, "tag": "20261201000100_create_widget", "breakpoints": true },
+    { "idx": 2, "version": "7", "when": 1796083320000, "tag": "20261201000200_broken_statement", "breakpoints": true }
+  ]
+}
