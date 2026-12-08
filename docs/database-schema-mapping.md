@@ -89,7 +89,7 @@ scaffold** with no database tables, no Drizzle and no PostgreSQL code. Appendix 
 | AD-03 | Firebase services must not be used in the HFA MVP; Firebase/Firestore is legacy |
 | AD-04 | Every user-data query is scoped to the authenticated user's ID |
 | AD-05 | Users must never access another user's data |
-| AD-06 | Firebase Authentication is not a target dependency; the replacement was pending |
+| AD-06 | **Better Auth is the confirmed authentication solution.** Firebase Authentication is legacy and is being replaced by Better Auth |
 | AD-07 | No Firebase source code is modified or deleted during ST1-001 |
 
 ### 3.4 Reconciliation of AD-01 to AD-07 with Spec v1.2 (via S1, S2)
@@ -101,7 +101,7 @@ scaffold** with no database tables, no Drizzle and no PostgreSQL code. Appendix 
 | AD-03 | The architecture names no Firebase service anywhere (S1 §C, §I) | **Consistent** |
 | AD-04 | "Every query on user data scoped by user_id = :authUserId" (S1 §C L2 p6, §F p16, §G p17) | **Consistent and now `SPEC`.** The architecture adds the column name `user_id` |
 | AD-05 | RLS and isolation tests: "User A cannot read User B's protected records" (S1 §G p17; S2 ST1-007, ST1-008) | **Consistent, and strengthened** by database-level RLS |
-| AD-06 | Authentication is **Better Auth** (S1 §B p2, §G p17, §H p19; S2 ST1-013, ST1-014) | **Outdated wording.** "Replacement pending" is now resolved: Better Auth. Its table names, ID type and deployment model are `[Verify]` (section 19, Appendix C) |
+| AD-06 | Authentication is **Better Auth** (S1 §B p2, §G p17, §H p19; S2 ST1-013, ST1-014) | **Consistent.** Better Auth is the confirmed authentication solution; Firebase Authentication is legacy and is being replaced by Better Auth (ST1-013, ST1-014). Only implementation details (table names, ID type, deployment model) are `[Verify]` (section 19, Appendix C) |
 | AD-07 | S2 places Fastify, Better Auth and the DB connection in ST1-002, ST1-009, ST1-013 | **Still valid** for ST1-001. Firebase replacement happens in those later tasks |
 
 **Other outdated assumptions corrected in this revision:**
@@ -537,7 +537,7 @@ flowchart TD
 | ID | Issue | Evidence | Status |
 | --- | --- | --- | --- |
 | X-01 | README and `backend/package.json` describe an Express + Firebase stack; the architecture is Fastify + NeonDB + Drizzle + Better Auth | README; S1 §C L2; ADR-002, -003 | OPEN: update in a later task |
-| X-02 | Authentication source undefined | — | **RESOLVED**: Better Auth (S1 §G; S2 ST1-013) |
+| X-02 | The legacy code authenticates with Firebase Authentication; the confirmed solution is Better Auth | `middlewares/auth.ts`, `config/firebase.ts` vs AD-06 (S1 §G; S2 ST1-013) | **RESOLVED**: Better Auth confirmed (AD-06); Firebase Authentication replaced in ST1-013, ST1-014 |
 | X-03 | `BaseModel` suggests the Firebase uid as a record id | `models/BaseModel.ts` line 82 | **RESOLVED**: legacy; IDs come from Better Auth / OQ-04 |
 | X-04 | Is the "Backend Development Plan" the same as the Stage 1 plan? | — | **RESOLVED**: S2 is the Stage 1 plan |
 | X-05 | RLS and service role undefined | — | **RESOLVED**: RLS-02, RLS-04 |
@@ -600,7 +600,7 @@ All are for **Mohan Kumar**. Questions resolved in this revision are listed at t
 | --- | --- | --- | --- | --- |
 | B1 | ~~Missing documents~~ | **Partly resolved**: S1 and S2 available; Spec v1.2 itself still missing (OQ-03) | Mohan | Yes; the mapping is based on S1 |
 | B2 | ~~Platform conflict~~ | **Resolved** | — | — |
-| B3 | ~~Authentication undefined~~ | **Resolved**: Better Auth. Remaining `[Verify]` items in B5 | — | — |
+| B3 | ~~Authentication solution~~ | **Resolved**: Better Auth is the confirmed authentication solution (AD-06). Remaining `[Verify]` implementation details in B5 | — | — |
 | B4 | ~~Isolation enforcement undefined~~ | **Resolved**: RLS-01 to RLS-04. Details in OQ-35 to OQ-38 | — | — |
 | B5 | `[Verify]` | Better Auth table names, ID type and deployment model decide every `user_id` FK and its type | Spike 2 / Mohan | ST1-001 review yes; ST1-004 no |
 | B6 | `[Verify]` | Neon pooler behaviour with RLS and `SET LOCAL` | Spike 3 / Mohan | ST1-004 yes; ST1-006/007 no |
@@ -658,8 +658,18 @@ architecture (S1 §C L2: Fastify, Drizzle, Better Auth). The "Replaced in" colum
 | Firebase Authentication | `firebase-admin/auth` | `config/firebase.ts`, `types/express.d.ts`, `middlewares/auth.ts` | Legacy (AD-06) → Better Auth |
 | Cloud Firestore | `firebase-admin/firestore` | `config/firebase.ts`, `models/BaseModel.ts` | Legacy (AD-03) → NeonDB + Drizzle |
 
-No other Firebase service, rules file or Firebase config file exists. All 13 files outside
-`node_modules`, `dist` and `docs` that mention Firebase are listed below.
+No other Firebase service, rules file or Firebase config file exists.
+
+**Firebase-related files: 16 distinct paths** (verified against the repository on 2026-12-08;
+`node_modules`, `backend/dist/` and `docs/` excluded). All 16 are tracked by git, and no path is listed twice.
+
+- **14 files reference Firebase / Firestore directly.** Their text contains "firebase" or "firestore": 8 in A.1 and all 6 in A.2 (including `pnpm-lock.yaml`).
+- **2 files re-export a Firebase-dependent module without naming Firebase:** `backend/src/models/index.ts` (re-exports the Firestore `BaseModel`) and `backend/src/middlewares/index.ts` (re-exports the Firebase `requireAuth`).
+
+Files that only *use* these modules are not counted, for example `backend/src/bootstrap/app.ts`.
+The earlier figure of 13 left out `pnpm-lock.yaml`, `models/index.ts` and `middlewares/index.ts`.
+
+Breakdown: A.1 lists 10 paths and A.2 lists 6.
 
 ### A.1 Source and test files
 
@@ -667,8 +677,10 @@ No other Firebase service, rules file or Firebase config file exists. All 13 fil
 | --- | --- | --- |
 | `backend/src/config/firebase.ts` | Firebase app, `auth`, Firestore `db` | `db` → ST1-002 (connection); `auth` → ST1-013 |
 | `backend/src/index.ts` (line 1) | Imports Firebase at startup | ST1-009 (Fastify bootstrap) |
-| `backend/src/models/BaseModel.ts`, `models/index.ts` | Firestore collection wrapper; no collections defined | ST1-004 (Drizzle schema) |
+| `backend/src/models/BaseModel.ts` | Firestore collection wrapper; no collections defined | ST1-004 (Drizzle schema) |
+| `backend/src/models/index.ts` | Re-exports `BaseModel` (no direct Firebase reference) | ST1-004 (Drizzle schema) |
 | `backend/src/middlewares/auth.ts` | Firebase ID-token check | ST1-013, ST1-014 (Better Auth session validation) |
+| `backend/src/middlewares/index.ts` (line 4) | Re-exports `requireAuth` (no direct Firebase reference) | ST1-014 |
 | `backend/src/types/express.d.ts` | `req.user` typed as Firebase `DecodedIdToken` | ST1-014 |
 | `backend/src/middlewares/errorHandler.ts` (lines 24–28) | Firestore error code 6 → HTTP 409 | ST1-012 (RFC 9457 error handling) |
 | `backend/src/config/env.ts` (line 18) | `FIREBASE_PROJECT_ID` | ST1-002, ST1-011 |
