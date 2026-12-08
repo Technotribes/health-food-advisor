@@ -102,9 +102,11 @@ export function CameraScanPrototype() {
           <Text style={styles.cardTitle}>Captured Label</Text>
           <Image source={{ uri: photo }} style={styles.preview} />
 
-          <Text style={styles.cardTitle}>Extracted Ingredients</Text>
+          <Text style={styles.cardTitle}>Sample / Mock OCR Ingredients</Text>
           <Text style={styles.description}>
-            Review and correct the extracted text before confirming.
+            Actual OCR processing is not implemented yet. The sample text below
+            is mock data for prototype testing—you can edit it before
+            confirming.
           </Text>
 
           <TextInput
@@ -115,7 +117,7 @@ export function CameraScanPrototype() {
               setIngredients(value);
               setConfirmed(false);
             }}
-            placeholder="Ingredient text will appear here"
+            placeholder="Sample ingredient text will appear here"
             placeholderTextColor={colors.textSecondary}
           />
 
@@ -128,7 +130,7 @@ export function CameraScanPrototype() {
 
           {confirmed ? (
             <Text style={styles.success}>
-              Ingredients validated successfully!
+              Ingredients confirmed for prototype.
             </Text>
           ) : null}
         </Card>
