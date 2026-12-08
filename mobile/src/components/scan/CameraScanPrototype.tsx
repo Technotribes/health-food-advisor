@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  ActivityIndicator,
   Image,
   Modal,
   StyleSheet,
@@ -25,9 +26,14 @@ export function CameraScanPrototype() {
   const [confirmed, setConfirmed] = useState(false);
   const [camera, setCamera] = useState<CameraView | null>(null);
   const [permissionDenied, setPermissionDenied] = useState(false);
+  const [isCapturing, setIsCapturing] = useState(false);
+  const [captureError, setCaptureError] = useState<string | null>(null);
+
+  const canConfirm = ingredients.trim().length > 0;
 
   const openCamera = async () => {
     setPermissionDenied(false);
+    setCaptureError(null);
     if (!permission?.granted) {
       const result = await requestPermission();
       if (!result.granted) {
@@ -38,12 +44,26 @@ export function CameraScanPrototype() {
     setCameraOpen(true);
   };
 
+  const closeCamera = () => {
+    if (isCapturing) return;
+    setCaptureError(null);
+    setCameraOpen(false);
+  };
+
   const capturePhoto = async () => {
-    if (!camera) return;
+    if (!camera || isCapturing) return;
 
-    const result = await camera.takePictureAsync();
+    setIsCapturing(true);
+    setCaptureError(null);
 
-    if (result?.uri) {
+    try {
+      const result = await camera.takePictureAsync();
+
+      if (!result?.uri) {
+        setCaptureError('Could not capture label photo. Please try again.');
+        return;
+      }
+
       setPhoto(result.uri);
       setCameraOpen(false);
       setConfirmed(false);
@@ -52,7 +72,16 @@ export function CameraScanPrototype() {
       setIngredients(
         'Wheat flour, Sugar, Vegetable oil, Milk solids, Salt, Emulsifier'
       );
+    } catch {
+      setCaptureError('Failed to capture label photo. Please try again.');
+    } finally {
+      setIsCapturing(false);
     }
+  };
+
+  const handleConfirmIngredients = () => {
+    if (!canConfirm) return;
+    setConfirmed(true);
   };
 
   return (
@@ -60,7 +89,7 @@ export function CameraScanPrototype() {
       <Modal
         visible={cameraOpen}
         animationType="slide"
-        onRequestClose={() => setCameraOpen(false)}
+        onRequestClose={closeCamera}
       >
         <View style={styles.cameraContainer}>
           <CameraView
@@ -68,12 +97,33 @@ export function CameraScanPrototype() {
             style={styles.camera}
             facing="back"
           />
-          <TouchableOpacity style={styles.captureButton} onPress={capturePhoto}>
-            <Text style={styles.captureText}>Capture Label</Text>
+          {captureError ? (
+            <View style={styles.captureErrorBanner}>
+              <Text style={styles.captureErrorText}>{captureError}</Text>
+            </View>
+          ) : null}
+          <TouchableOpacity
+            style={[
+              styles.captureButton,
+              isCapturing && styles.captureButtonDisabled,
+            ]}
+            onPress={capturePhoto}
+            disabled={isCapturing}
+            activeOpacity={0.8}
+          >
+            {isCapturing ? (
+              <View style={styles.capturingRow}>
+                <ActivityIndicator size="small" color={colors.textInverse} />
+                <Text style={styles.captureText}>Capturing...</Text>
+              </View>
+            ) : (
+              <Text style={styles.captureText}>Capture Label</Text>
+            )}
           </TouchableOpacity>
           <TouchableOpacity
-            style={styles.cancelButton}
-            onPress={() => setCameraOpen(false)}
+            style={[styles.cancelButton, isCapturing && styles.cancelButtonDisabled]}
+            onPress={closeCamera}
+            disabled={isCapturing}
           >
             <Text style={styles.cancelText}>Cancel</Text>
           </TouchableOpacity>
@@ -121,14 +171,25 @@ export function CameraScanPrototype() {
             placeholderTextColor={colors.textSecondary}
           />
 
+          {!canConfirm ? (
+            <Text style={styles.validationHint}>
+              Enter at least one ingredient before confirming.
+            </Text>
+          ) : null}
+
           <TouchableOpacity
-            style={styles.primaryButton}
-            onPress={() => setConfirmed(true)}
+            style={[
+              styles.primaryButton,
+              !canConfirm && styles.primaryButtonDisabled,
+            ]}
+            onPress={handleConfirmIngredients}
+            disabled={!canConfirm}
+            activeOpacity={0.85}
           >
             <Text style={styles.buttonText}>Confirm Ingredients</Text>
           </TouchableOpacity>
 
-          {confirmed ? (
+          {confirmed && canConfirm ? (
             <Text style={styles.success}>
               Ingredients confirmed for prototype.
             </Text>
@@ -163,6 +224,14 @@ const styles = StyleSheet.create({
     borderRadius: radii.md,
     alignItems: 'center',
     marginTop: spacing.sm,
+  },
+  primaryButtonDisabled: {
+    backgroundColor: colors.border,
+  },
+  validationHint: {
+    color: colors.textSecondary,
+    fontSize: typography.sizes.xs,
+    marginBottom: spacing.xs,
   },
   buttonText: {
     color: colors.textInverse,
@@ -205,6 +274,28 @@ const styles = StyleSheet.create({
     padding: spacing.xl,
     alignItems: 'center',
   },
+  captureButtonDisabled: {
+    backgroundColor: colors.primaryDark,
+    opacity: 0.75,
+  },
+  capturingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  captureErrorBanner: {
+    backgroundColor: colors.errorLight,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
+    borderTopWidth: 1,
+    borderTopColor: colors.error,
+  },
+  captureErrorText: {
+    color: colors.error,
+    fontSize: typography.sizes.sm,
+    fontWeight: typography.weights.semibold,
+    textAlign: 'center',
+  },
   captureText: {
     color: colors.textInverse,
     fontSize: typography.sizes.lg,
@@ -214,6 +305,9 @@ const styles = StyleSheet.create({
     backgroundColor: colors.overlayButton,
     padding: spacing.lg,
     alignItems: 'center',
+  },
+  cancelButtonDisabled: {
+    opacity: 0.5,
   },
   cancelText: {
     color: colors.textInverse,
