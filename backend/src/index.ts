@@ -1,5 +1,6 @@
 import "./config/firebase";
 import { createApp } from "./bootstrap/app";
+import { startServer } from "./bootstrap/server";
 import { env } from "./config/env";
 import { closeDatabase, formatDatabaseError, initDatabase } from "./db";
 
@@ -13,26 +14,14 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const app = createApp();
-
-  const server = app.listen(env.port, (error?: Error) => {
-    if (error) {
-      console.error("Failed to start server:", error);
-      void closeDatabase().finally(() => process.exit(1));
-      return;
-    }
-    console.log(`Server listening on http://localhost:${env.port} (${env.nodeEnv})`);
+  // Server errors (including a failed start) close the pool and exit with 1.
+  // `shutdown` closes the server, then the pool; it exits with 1 if a server
+  // error occurred, otherwise 0.
+  const { shutdown } = startServer(createApp(), {
+    port: env.port,
+    nodeEnv: env.nodeEnv,
+    closeDatabase,
   });
-
-  const shutdown = (signal: NodeJS.Signals) => {
-    console.log(`${signal} received, shutting down`);
-    // Stop taking requests first, then release the database connections.
-    server.close(() => {
-      void closeDatabase().finally(() => process.exit(0));
-    });
-    // Force exit if open connections keep the server alive.
-    setTimeout(() => process.exit(1), 10_000).unref();
-  };
 
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);

@@ -1,8 +1,8 @@
 # Database Connection (ST1-002)
 
 How the HFA backend connects to PostgreSQL. Status: **implemented, pending Mohan's review**.
-The success path against the approved NeonDB development database has not been verified yet:
-access and credentials were unavailable (see [Limitations](#limitations-and-open-items)).
+The success path was verified against the approved NeonDB development database on 2026-12-08: both
+integration tests ran and passed (see [Verified Neon result](#verified-neon-result)).
 
 ## Approach
 
@@ -10,7 +10,7 @@ access and credentials were unavailable (see [Limitations](#limitations-and-open
 | --- | --- | --- |
 | Database | PostgreSQL on **NeonDB** | AD-01; Spec v1.2 via `database-schema-mapping.md` §4 |
 | ORM | **Drizzle ORM** (`drizzle-orm`) | AD-02; ADR-003 |
-| Driver | **node-postgres** (`pg`) via `drizzle-orm/node-postgres` | Chosen for ST1-002 (the architecture does not name a driver); **Mohan to confirm** |
+| Driver | **node-postgres** (`pg`) via `drizzle-orm/node-postgres` | Chosen for ST1-002 (the architecture does not name a driver). Provisionally approved by Mohan Kumar for ST1-002; final approval remains subject to PR review. |
 | Connections | One `pg.Pool` per process, shared by everything | ST1-002 |
 
 **Why `pg`:**
@@ -25,7 +25,8 @@ Code:
 | `backend/src/config/database.ts` | Reads and validates the settings (`loadDatabaseConfig`) |
 | `backend/src/db/client.ts` | Pool and Drizzle lifecycle: `initDatabase`, `getDatabase`, `pingDatabase`, `closeDatabase` |
 | `backend/src/db/index.ts` | Public entry point: import from `src/db` |
-| `backend/src/index.ts` | Startup: checks the database before listening; closes it on shutdown |
+| `backend/src/index.ts` | Startup: checks the database before listening, then calls `startServer` and wires `SIGINT` / `SIGTERM` to its shutdown |
+| `backend/src/bootstrap/server.ts` | `startServer`: starts the HTTP server, handles its `error` event and provides the graceful shutdown |
 
 ## Environment variables
 
@@ -83,8 +84,16 @@ runs `select 1` on the open pool, for the readiness endpoint in ST1-010.
 
 `closeDatabase()` ends the pool and waits for checked-out connections to be released. It is safe to
 call before initialisation, twice, or concurrently, and it never throws. A failure while closing is
-logged. On `SIGINT` / `SIGTERM`, `src/index.ts` stops the HTTP server first, then calls
-`closeDatabase()`, then exits.
+logged. On `SIGINT` / `SIGTERM`, the shutdown from `startServer` (`src/bootstrap/server.ts`) stops the
+HTTP server first, then calls `closeDatabase()`, then exits with code 0. If open connections keep the
+server alive, it forces exit with code 1 after 10 seconds.
+
+**HTTP server errors:** `startServer` handles the server's `error` event. Any server error, whether
+the server failed to start (for example `EADDRINUSE`, port already in use) or failed later, logs
+`Server error on port <port> (<error code>); shutting down`, closes the database pool, and exits with
+code 1 once the pool is closed. Only the first error triggers this; later errors are ignored. If a
+server error occurs while a graceful shutdown is already running, the process still exits with code 1,
+never 0.
 
 **For future code:** a new entry point (Fastify in ST1-009, the worker in ST1-017, test harnesses)
 must call `initDatabase()` at start and `await closeDatabase()` during its own shutdown, after it stops
@@ -125,15 +134,32 @@ which git ignores, and run `pnpm test:integration`. Do not pass the URL on the c
 would be saved in shell history. Plain `pnpm test` does not load `.env`, so there the test stays
 skipped. The test only runs `select 1` and a deliberate wrong-password attempt. It creates no tables and no data.
 
+**A successful exit does not mean the test ran.** If `backend/.env` is missing or `TEST_DATABASE_URL`
+is not set, both tests are skipped and `pnpm test:integration` still exits with code 0. Check the Jest
+summary: it must read `Tests: 2 passed, 2 total`, with no `skipped` count.
+
+### Verified Neon result
+
+On **2026-12-08**, `pnpm test:integration --verbose` (run from `backend/`) executed both tests against
+the approved Neon development database. Result: **2 passed, 0 failed, 0 skipped**.
+
+| Test | Result |
+| --- | --- |
+| connects, answers select 1 and closes | Passed |
+| rejects a wrong password with a safe error | Passed |
+
+The tests are read-only: they run only `select 1` and a connection attempt with a wrong password. They
+did not modify database data or schema.
+
 ## Limitations and open items
 
 | Item | Status |
 | --- | --- |
-| Success path (connect, `select 1`, graceful close) against the approved Neon development database | **BLOCKED**: no access or credentials. Run the opt-in integration test once available |
-| Driver choice (`pg`) | Chosen during ST1-002; **needs Mohan's confirmation** |
+| Success path (connect, `select 1`, graceful close) against the approved Neon development database | **Verified on 2026-12-08**: 2 passed, 0 failed, 0 skipped (see [Verified Neon result](#verified-neon-result)) |
+| Driver choice (`pg`) | Provisionally approved by Mohan Kumar for ST1-002; final approval remains subject to PR review. |
 | Pooled vs direct Neon endpoint for the API; the worker uses a direct connection (Spec v1.2: "Direct database connection (not pooled)") | `[Verify]`, spike 3 (V-05, V-07). Decide before ST1-007 / ST1-017 |
 | `SET LOCAL app.user_id` through the Neon pooler | `[Verify]`, spike 3. Implemented in ST1-007, not here |
 | Database roles (`app`, `worker`, `migrations`) | Defined in ST1-006 / ST1-007. Until then `DATABASE_URL` is a development credential; once roles exist it must be the least-privilege `app` role |
 | Migrations (`drizzle-kit`) and tables | ST1-003, ST1-004. Not installed or created here |
 | Legacy Firebase initialisation in `src/index.ts` | Unchanged (AD-07). Removed in later tasks (`database-schema-mapping.md` Appendix A) |
-| `channel_binding=require` in Neon's default connection strings | Not tested with `pg` |
+| `channel_binding=require` in Neon's default connection strings | The verified development URL includes it and the connection succeeds. Whether `pg` actually enforces channel binding has **not** been independently verified |
