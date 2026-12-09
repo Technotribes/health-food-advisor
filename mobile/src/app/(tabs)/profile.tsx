@@ -55,10 +55,16 @@ export default function ProfileScreen() {
         <View style={styles.configRow}>
           <Text style={styles.configLabel}>API Mode</Text>
           <Text style={styles.configValue}>
-            {apiConfig.isApiConfigured
+            {apiConfig.configStatus === 'configured'
               ? 'Configured via EXPO_PUBLIC_API_BASE_URL'
-              : 'Mock Data Mode (no API URL set)'}
+              : apiConfig.configStatus === 'invalid'
+                ? 'Invalid API URL (using Mock Data Mode)'
+                : 'Mock Data Mode (no API URL set)'}
           </Text>
+        </View>
+        <View style={styles.configRow}>
+          <Text style={styles.configLabel}>Request Timeout</Text>
+          <Text style={styles.configValue}>{apiConfig.requestTimeoutMs} ms</Text>
         </View>
       </Card>
     </ScreenContainer>

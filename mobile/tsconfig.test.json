@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "commonjs",
+    "moduleResolution": "node10",
+    "customConditions": null,
+    "ignoreDeprecations": "6.0",
+    "noEmit": false,
+    "outDir": ".test-dist",
+    "types": ["node"]
+  },
+  "include": ["tests/**/*.ts"],
+  "exclude": []
+}
