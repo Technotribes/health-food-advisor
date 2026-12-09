@@ -7,21 +7,31 @@ interface ErrorStateProps {
   message?: string;
   retryLabel?: string;
   onRetry?: () => void;
+  isNetworkError?: boolean;
 }
 
 export function ErrorState({
-  title = 'Something went wrong',
-  message = 'We could not load this information right now. Please try again.',
+  title,
+  message,
   retryLabel = 'Try Again',
   onRetry,
+  isNetworkError = false,
 }: ErrorStateProps) {
+  const resolvedTitle =
+    title ?? (isNetworkError ? 'No internet connection' : 'Something went wrong');
+  const resolvedMessage =
+    message ??
+    (isNetworkError
+      ? 'Please check your internet connection and try again.'
+      : 'We could not load this information right now. Please try again.');
+
   return (
     <View style={styles.container}>
       <View style={styles.badge}>
-        <Text style={styles.badgeText}>!</Text>
+        <Text style={styles.badgeText}>{isNetworkError ? '!' : '!'}</Text>
       </View>
-      <Text style={styles.title}>{title}</Text>
-      <Text style={styles.message}>{message}</Text>
+      <Text style={styles.title}>{resolvedTitle}</Text>
+      <Text style={styles.message}>{resolvedMessage}</Text>
       {onRetry ? (
         <TouchableOpacity
           style={styles.button}
