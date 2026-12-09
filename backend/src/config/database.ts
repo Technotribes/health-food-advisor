@@ -133,15 +133,28 @@ export function parseConnectionUrl(
 }
 
 /**
- * Reads and validates the database settings. Throws `DatabaseConfigError`
- * listing every problem found. There is no default URL in any environment.
+ * Reads and validates the application's database settings. Throws
+ * `DatabaseConfigError` listing every problem found. There is no default URL in
+ * any environment, and only `DATABASE_URL` is ever used as the connection.
  *
  * In production (`NODE_ENV=production`) the URL must also request TLS and must
- * not point at a local database, so development settings cannot slip through.
+ * not point at a local database, so development settings cannot slip through,
+ * and `MIGRATION_DATABASE_URL` must not be present at all.
  */
 export function loadDatabaseConfig(source: Env = process.env): DatabaseConfig {
   const problems: string[] = [];
   const parsed = parseConnectionUrl(source, "DATABASE_URL", problems);
+
+  // Migration credentials belong to the migration step only (ST1-003). The
+  // application never reads MIGRATION_DATABASE_URL; in production it refuses
+  // to start if the variable is even present in its environment.
+  // Outside production a developer's .env legitimately holds both.
+  const isProduction = (source.NODE_ENV ?? "development") === "production";
+  if (isProduction && source.MIGRATION_DATABASE_URL?.trim()) {
+    problems.push(
+      "MIGRATION_DATABASE_URL must not be set in the application's environment in production",
+    );
+  }
 
   const pool: DatabasePoolConfig = {
     max: readIntSetting(

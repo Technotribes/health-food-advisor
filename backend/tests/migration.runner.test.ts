@@ -9,21 +9,18 @@ import {
   type MigrationOptions,
 } from "../src/db/migrations/runner";
 import { readLocalMigrations } from "../src/db/migrations/journal";
-import { FakeMigrationClient, pgError } from "./helpers/fake-migration-client";
+import { IDENTITY_SQL } from "../src/db/migrations/identity";
+import { devConfig, FakeMigrationClient, pgError } from "./helpers/fake-migration-client";
 
 const VALID = path.join(__dirname, "fixtures", "migrations", "valid");
 const FAILING = path.join(__dirname, "fixtures", "migrations", "failing");
 const EMPTY = path.join(__dirname, "..", "drizzle");
 
 const SECRET = "synthetic-secret-789";
-const config = {
-  connectionString: `postgresql://synthetic_user:${SECRET}@db.example.test:5432/hfa_test`,
-  database: "hfa_test",
-  tls: false,
-  connectionTimeoutMillis: 1_000,
-  lockTimeoutMillis: 1_000,
-  applicationName: "hfa-migrations",
-};
+// Development config with no DATABASE_URL: the identity probe is skipped with a
+// warning, so these tests focus on the runner. Identity has its own tests.
+const config = { ...devConfig, connectionString: `postgresql://synthetic_user:${SECRET}@db.example.test:5432/hfa_test` };
+const identityQueries = new Set<string>(Object.values(IDENTITY_SQL));
 
 function setup(folder = VALID) {
   const client = new FakeMigrationClient();
@@ -55,7 +52,9 @@ async function failure(promise: Promise<unknown>): Promise<MigrationError> {
   return error as MigrationError;
 }
 
-const texts = (client: FakeMigrationClient) => client.queries.map((q) => q.text);
+/** Queries sent, excluding the identity queries that always come first. */
+const texts = (client: FakeMigrationClient) =>
+  client.queries.map((q) => q.text).filter((text) => !identityQueries.has(text));
 
 describe("runMigrations", () => {
   it("applies every pending migration in one transaction, under the lock", async () => {
@@ -76,7 +75,7 @@ describe("runMigrations", () => {
     expect(order.filter((t) => t === "COMMIT")).toHaveLength(1);
     expect(order.indexOf(MIGRATION_SQL.setLockTimeout)).toBe(order.indexOf("BEGIN") + 1);
     expect(order.at(-1)).toBe(MIGRATION_SQL.unlock);
-    expect(client.queries[0]!.values).toEqual([MIGRATION_LOCK_KEY]);
+    expect(client.queries.find((q) => q.text === MIGRATION_SQL.tryLock)!.values).toEqual([MIGRATION_LOCK_KEY]);
     expect(client.ended).toBe(true);
 
     expect(result.status.plan.pending).toEqual([]);

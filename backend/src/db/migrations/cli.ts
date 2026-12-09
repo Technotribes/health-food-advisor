@@ -5,6 +5,10 @@
  *   init     migrate a database with no history exit 0 done, 1 failed or not fresh
  *   status   read-only report                   exit 0 up to date, 2 pending, 1 problem
  *
+ * Every command first verifies the migration and application connections'
+ * actual PostgreSQL identities; in production a failed check exits 1 before
+ * anything is read or changed.
+ *
  * Settings come from the environment (MIGRATION_DATABASE_URL is required).
  * Output never contains the connection URL, host, user, password or error details.
  */
@@ -43,9 +47,25 @@ const STATE_LABEL = {
   out_of_order: "OUT OF ORDER",
 } as const;
 
+const TARGET_LABEL = {
+  same: "Same logical database/environment verified",
+  lineage: "same cluster lineage and database name only (live server not proven)",
+  different: "DIFFERENT logical database/environment",
+  unknown: "not verified",
+} as const;
+
+const ROLE_LABEL = {
+  separate: "separate",
+  identical: "IDENTICAL (or the application role can switch to the migration role)",
+  unverified: "not verified",
+  not_compared: "not compared",
+} as const;
+
 function report(status: MigrationStatus, logger: MigrationLogger): void {
-  const { plan } = status;
+  const { plan, identity } = status;
   logger.info(`[migrations] database "${status.database}"`);
+  logger.info(`[migrations] target: ${TARGET_LABEL[identity.target]}`);
+  logger.info(`[migrations] roles: ${ROLE_LABEL[identity.role]}`);
   if (plan.migrations.length === 0 && plan.unknownApplied.length === 0) {
     logger.info("[migrations] no migrations defined");
   }

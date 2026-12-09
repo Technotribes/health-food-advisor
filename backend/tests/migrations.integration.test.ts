@@ -1,10 +1,15 @@
 /**
- * Migration framework against a real PostgreSQL server (ST1-003 Phase 5).
+ * Migration framework against a real PostgreSQL server (ST1-003).
  *
- * LOCAL THROWAWAY DATABASE ONLY. Opt-in: skipped unless
- * MIGRATION_TEST_DATABASE_URL is set, and it refuses to run (and never
- * connects) unless that URL's host is localhost, 127.0.0.1 or ::1. Never
- * point it at Neon or any shared database.
+ * DISPOSABLE LOCAL CLUSTER ONLY. Opt-in: skipped only when
+ * MIGRATION_TEST_DATABASE_URL is not set at all. Once it is set, the suite
+ * FAILS (never skips, never connects) unless:
+ *   - the host is localhost, 127.0.0.1 or ::1;
+ *   - the URL names an explicit port other than 5432 (the default service);
+ *   - MIGRATION_TEST_DISPOSABLE=1 is set;
+ * and, after connecting, it refuses to create or drop anything unless the
+ * URL's database carries the comment DISPOSABLE_CLUSTER_COMMENT, which only the
+ * disposable-cluster setup writes. Never point it at Neon or a shared database.
  *
  * The URL's role needs CREATEDB: each test creates its own empty database
  * named hfa_migtest_<random>, and drops only that database afterwards.
@@ -22,6 +27,7 @@ import { migrate as drizzleMigrate } from "drizzle-orm/node-postgres/migrator";
 import { Client } from "pg";
 import { loadMigrationConfig, type MigrationConfig } from "../src/config/migration";
 import { EXIT, runCli } from "../src/db/migrations/cli";
+import { WARNINGS } from "../src/db/migrations/identity";
 import { readLocalMigrations } from "../src/db/migrations/journal";
 import {
   getMigrationStatus,
@@ -40,7 +46,27 @@ const hostOf = (value: string): string | undefined => {
     return undefined;
   }
 };
-const isLocal = url !== undefined && url !== "" && LOCAL_HOSTS.has(hostOf(url) ?? "");
+const portOf = (value: string): string | undefined => {
+  try {
+    return new URL(value).port || undefined;
+  } catch {
+    return undefined;
+  }
+};
+/** Written by the disposable-cluster setup on the test database (COMMENT ON DATABASE). */
+export const DISPOSABLE_CLUSTER_COMMENT = "hfa-disposable-test-cluster";
+
+const guardProblems = (): string[] => {
+  if (!url) return [];
+  const problems: string[] = [];
+  if (!LOCAL_HOSTS.has(hostOf(url) ?? "")) problems.push("the host must be localhost, 127.0.0.1 or ::1");
+  const port = portOf(url);
+  if (!port || port === "5432") problems.push("the URL must name an explicit port other than 5432");
+  if (process.env.MIGRATION_TEST_DISPOSABLE !== "1") problems.push("MIGRATION_TEST_DISPOSABLE=1 must be set");
+  return problems;
+};
+const problems = guardProblems();
+const isLocal = url !== undefined && url !== "" && problems.length === 0;
 
 const FIXTURES = path.join(__dirname, "fixtures", "migrations");
 /** Exactly the names this file generates: hfa_migtest_ + 12 hex characters. */
@@ -49,12 +75,12 @@ const TIMEOUT_MS = 60_000;
 const silent = { info: () => undefined, error: () => undefined };
 
 if (url && !isLocal) {
-  // Fail loudly rather than skip: a non-local URL here is a configuration mistake.
+  // Fail loudly rather than skip: anything else is a configuration mistake.
   describe("migration integration (MIGRATION_TEST_DATABASE_URL)", () => {
-    it("refuses a non-local database", () => {
+    it("refuses anything but the disposable local test cluster", () => {
       throw new Error(
-        "MIGRATION_TEST_DATABASE_URL must point at a local throwaway database " +
-          "(localhost, 127.0.0.1 or ::1). These tests never run against a shared database.",
+        `MIGRATION_TEST_DATABASE_URL refused: ${problems.join("; ")}. ` +
+          "These tests run only against a disposable local cluster, never a shared database.",
       );
     });
   });
@@ -168,18 +194,27 @@ describeLocal("migration integration (local throwaway PostgreSQL)", () => {
 
   /** Names of databases this run created; the only ones it may drop. */
   const createdDatabases = new Set<string>();
+  /** Set only after the URL's database is confirmed to be the disposable cluster. */
+  let disposableConfirmed = false;
 
-  /** Creates an empty database with a fresh hfa_migtest_<12 hex> name. */
-  const createTestDatabase = async (): Promise<string> => {
+  const requireDisposable = () => {
+    if (!disposableConfirmed) throw new Error("refusing to change a cluster not confirmed as the disposable test cluster");
+  };
+
+  /** Creates an empty database (or a copy of `template`) with a fresh hfa_migtest_<12 hex> name. */
+  const createTestDatabase = async (template?: string): Promise<string> => {
+    requireDisposable();
     const name = `hfa_migtest_${randomBytes(6).toString("hex")}`;
     if (!TEST_DB_PATTERN.test(name)) throw new Error("unexpected test database name");
-    await admin.query(`CREATE DATABASE "${name}"`);
+    if (template !== undefined && !createdDatabases.has(template)) throw new Error("template must be a test database");
+    await admin.query(`CREATE DATABASE "${name}"${template ? ` TEMPLATE "${template}"` : ""}`);
     createdDatabases.add(name);
     return name;
   };
 
   /** Drops a database only if this run created it and its name matches the pattern. */
   const dropTestDatabase = async (name: string): Promise<void> => {
+    requireDisposable();
     if (!createdDatabases.has(name) || !TEST_DB_PATTERN.test(name)) {
       throw new Error("refusing to drop a database this test run did not create");
     }
@@ -187,13 +222,50 @@ describeLocal("migration integration (local throwaway PostgreSQL)", () => {
     createdDatabases.delete(name);
   };
 
+  /** Roles this run created (hfa_migtest_app_<12 hex>); the only ones it may drop. */
+  const createdRoles = new Set<string>();
+  const TEST_ROLE_PATTERN = /^hfa_migtest_app_[0-9a-f]{12}$/;
+
+  /** Creates a temporary login role; returns its name and a URL for `database`. Password never printed. */
+  const createTestRole = async (database: string): Promise<{ name: string; url: string }> => {
+    requireDisposable();
+    const name = `hfa_migtest_app_${randomBytes(6).toString("hex")}`;
+    const password = randomBytes(24).toString("hex");
+    if (!TEST_ROLE_PATTERN.test(name)) throw new Error("unexpected test role name");
+    await admin.query(`CREATE ROLE "${name}" LOGIN PASSWORD '${password}'`);
+    createdRoles.add(name);
+    const roleUrl = new URL(urlFor(database));
+    roleUrl.username = name;
+    roleUrl.password = password;
+    return { name, url: roleUrl.toString() };
+  };
+
+  const dropTestRole = async (name: string): Promise<void> => {
+    requireDisposable();
+    if (!createdRoles.has(name) || !TEST_ROLE_PATTERN.test(name)) {
+      throw new Error("refusing to drop a role this test run did not create");
+    }
+    await admin.query(`DROP ROLE IF EXISTS "${name}"`);
+    createdRoles.delete(name);
+  };
+
   beforeAll(async () => {
     admin = await connectTo(url!);
+    const { rows } = await admin.query<{ comment: string | null }>(
+      "select shobj_description(oid, 'pg_database') as comment from pg_database where datname = current_database()",
+    );
+    if (rows[0]?.comment !== DISPOSABLE_CLUSTER_COMMENT) {
+      throw new Error("MIGRATION_TEST_DATABASE_URL is not the disposable test cluster (database comment missing)");
+    }
+    disposableConfirmed = true;
   }, TIMEOUT_MS);
 
   afterAll(async () => {
-    // Anything a failed test left behind (still only databases this run created).
-    for (const name of [...createdDatabases]) await dropTestDatabase(name).catch(() => undefined);
+    // Anything a failed test left behind (still only what this run created).
+    if (disposableConfirmed) {
+      for (const name of [...createdDatabases]) await dropTestDatabase(name).catch(() => undefined);
+      for (const name of [...createdRoles]) await dropTestRole(name).catch(() => undefined);
+    }
     await admin?.end().catch(() => undefined);
     for (const dir of tempFolders) fs.rmSync(dir, { recursive: true, force: true });
   }, TIMEOUT_MS);
@@ -294,6 +366,12 @@ describeLocal("migration integration (local throwaway PostgreSQL)", () => {
   it("refuses a migration that arrives out of order instead of skipping it", async () => {
     const valid = folder("valid");
     const entries = readEntries(valid);
+    // Make the third migration independent of the second (temp copy only), so
+    // applying 1 and 3 first succeeds and the late arrival of 2 is what is tested.
+    fs.writeFileSync(
+      path.join(valid, `${entries[2]!.tag}.sql`),
+      'CREATE TABLE "migration_test"."gadget" ("id" integer PRIMARY KEY NOT NULL);\n',
+    );
     writeEntries(valid, [entries[0]!, entries[2]!]);
     await runMigrations(options(valid));
 
@@ -422,5 +500,136 @@ describeLocal("migration integration (local throwaway PostgreSQL)", () => {
     expect(error.reason).toBe("connection");
     expect(error.message).toContain("MIGRATION_DATABASE_URL");
     expect(error.message).not.toContain("definitely-not-the-password");
+  }, TIMEOUT_MS);
+
+  // ---- ST1-003 identity checks (development rules; production refusals are unit-tested) ----
+
+  /** Runs `fn` with a logger that captures warnings. */
+  const capture = () => {
+    const lines: string[] = [];
+    return { lines, logger: { info: (m: string) => lines.push(m), error: (m: string) => lines.push(m) } };
+  };
+  const withApp = (env: Record<string, string>) =>
+    loadMigrationConfig({ MIGRATION_DATABASE_URL: urlFor(database), NODE_ENV: "test", ...env });
+  const setMarker = async (db: string, value: string) => {
+    requireDisposable();
+    if (!createdDatabases.has(db)) throw new Error("marker only on test databases");
+    await admin.query(`ALTER DATABASE "${db}" SET hfa.database_id = '${value}'`);
+  };
+  const newId = () => randomBytes(16).toString("hex");
+
+  it("identity: same role on the same database is reported as identical (development warning)", async () => {
+    const valid = folder("valid");
+    const { lines, logger } = capture();
+    const cfg = withApp({ DATABASE_URL: urlFor(database) });
+
+    const result = await runMigrations({ ...options(valid), config: cfg, logger });
+
+    expect(result.applied).toHaveLength(3);
+    expect(result.status.identity.role).toBe("identical");
+    expect(result.status.identity.target).toBe("lineage");
+    expect(lines.some((l) => l.includes(WARNINGS.sameRole))).toBe(true);
+  }, TIMEOUT_MS);
+
+  it("identity: a different role on the same database is separate", async () => {
+    const valid = folder("valid");
+    const role = await createTestRole(database);
+    try {
+      const { lines, logger } = capture();
+      const status = await getMigrationStatus({ ...options(valid), config: withApp({ DATABASE_URL: role.url }), logger });
+
+      expect(status.identity.role).toBe("separate");
+      expect(status.identity.target).toBe("lineage");
+      expect(lines.some((l) => l.includes(WARNINGS.sameRole))).toBe(false);
+      expect(lines.some((l) => l.includes(WARNINGS.lineageOnly))).toBe(true);
+    } finally {
+      await dropTestRole(role.name);
+    }
+  }, TIMEOUT_MS);
+
+  it("identity: same cluster lineage but a different database is a target mismatch", async () => {
+    const valid = folder("valid");
+    const other = await createTestDatabase();
+    try {
+      const { lines, logger } = capture();
+      const status = await getMigrationStatus({ ...options(valid), config: withApp({ DATABASE_URL: urlFor(other) }), logger });
+
+      expect(status.identity.target).toBe("different");
+      expect(status.identity.targetReasons).toEqual(["different database name"]);
+      expect(status.identity.role).toBe("not_compared");
+      expect(lines.some((l) => l.includes(WARNINGS.differentTarget))).toBe(true);
+    } finally {
+      await dropTestDatabase(other);
+    }
+  }, TIMEOUT_MS);
+
+  it("identity: matching markers verify the same logical database/environment", async () => {
+    const valid = folder("valid");
+    const id = newId();
+    await setMarker(database, id);
+    const role = await createTestRole(database);
+    try {
+      const { lines, logger } = capture();
+      const status = await getMigrationStatus({
+        ...options(valid),
+        config: withApp({ DATABASE_URL: role.url, EXPECTED_DATABASE_ID: id }),
+        logger,
+      });
+
+      expect(status.identity).toEqual(
+        expect.objectContaining({ target: "same", role: "separate", targetReasons: [], warnings: [] }),
+      );
+      expect(lines.filter((l) => l.includes("warning"))).toEqual([]);
+    } finally {
+      await dropTestRole(role.name);
+    }
+  }, TIMEOUT_MS);
+
+  it("identity: a marker that does not match EXPECTED_DATABASE_ID is a target mismatch", async () => {
+    const valid = folder("valid");
+    await setMarker(database, newId());
+    const status = await getMigrationStatus({
+      ...options(valid),
+      config: withApp({ DATABASE_URL: urlFor(database), EXPECTED_DATABASE_ID: newId() }),
+    });
+
+    expect(status.identity.target).toBe("different");
+    expect(status.identity.targetReasons).toEqual([
+      "migration connection database marker does not match EXPECTED_DATABASE_ID",
+      "application connection database marker does not match EXPECTED_DATABASE_ID",
+    ]);
+  }, TIMEOUT_MS);
+
+  it("identity: a copied database is not verified until its marker is regenerated", async () => {
+    const valid = folder("valid");
+    const original = newId();
+    await setMarker(database, original);
+    // A simulated copy. (CREATE DATABASE ... TEMPLATE does not carry database-level
+    // settings; cluster-level copies such as restores do. Either way the copy must
+    // be re-marked and verified before use.)
+    const copy = await createTestDatabase(database);
+    try {
+      const copyConfig = (expected: string) =>
+        loadMigrationConfig({
+          MIGRATION_DATABASE_URL: urlFor(copy),
+          DATABASE_URL: urlFor(copy),
+          EXPECTED_DATABASE_ID: expected,
+          NODE_ENV: "test",
+        });
+
+      const before = await getMigrationStatus({ ...options(valid), config: copyConfig(original) });
+      expect(before.identity.target).not.toBe("same");
+      expect(before.identity.targetReasons).toContain("migration connection database marker is missing");
+
+      const regenerated = newId();
+      await setMarker(copy, regenerated);
+      const after = await getMigrationStatus({ ...options(valid), config: copyConfig(regenerated) });
+      expect(after.identity.target).toBe("same");
+      // The copy's new marker is not the original's: the original environment's ID no longer matches.
+      const stale = await getMigrationStatus({ ...options(valid), config: copyConfig(original) });
+      expect(stale.identity.target).toBe("different");
+    } finally {
+      await dropTestDatabase(copy);
+    }
   }, TIMEOUT_MS);
 });

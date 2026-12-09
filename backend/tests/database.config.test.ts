@@ -188,4 +188,47 @@ describe("loadDatabaseConfig", () => {
       expect(summary).toContain("TLS on");
     });
   });
+
+  // ST1-003: the application never consumes migration credentials.
+  describe("separation from MIGRATION_DATABASE_URL", () => {
+    const MIGRATION_SECRET = "synthetic-migration-secret-999";
+    const MIGRATION_URL = `postgresql://synthetic_migrator:${MIGRATION_SECRET}@ep-direct.example.test:5432/hfa_prod?sslmode=verify-full`;
+
+    it("does not accept MIGRATION_DATABASE_URL in place of DATABASE_URL", () => {
+      const error = configError({ MIGRATION_DATABASE_URL: MIGRATION_URL });
+      expect(error.problems).toEqual(["DATABASE_URL is required"]);
+      expect(error.message).not.toContain(MIGRATION_SECRET);
+    });
+
+    it("uses DATABASE_URL, never MIGRATION_DATABASE_URL, when both are set (development)", () => {
+      const config = loadDatabaseConfig({ DATABASE_URL: DEV_URL, MIGRATION_DATABASE_URL: MIGRATION_URL });
+      expect(config.connectionString).toBe(DEV_URL);
+      expect(JSON.stringify(config)).not.toContain(MIGRATION_SECRET);
+    });
+
+    it("allows MIGRATION_DATABASE_URL in a development environment (a developer's .env holds both)", () => {
+      expect(() =>
+        loadDatabaseConfig({ NODE_ENV: "development", DATABASE_URL: DEV_URL, MIGRATION_DATABASE_URL: MIGRATION_URL }),
+      ).not.toThrow();
+    });
+
+    it("refuses to start in production when MIGRATION_DATABASE_URL is present", () => {
+      const error = configError({ NODE_ENV: "production", DATABASE_URL: PROD_URL, MIGRATION_DATABASE_URL: MIGRATION_URL });
+      expect(error.problems).toEqual([
+        "MIGRATION_DATABASE_URL must not be set in the application's environment in production",
+      ]);
+      expectNoSecrets(error.message);
+      expect(error.message).not.toContain(MIGRATION_SECRET);
+    });
+
+    it("treats a blank MIGRATION_DATABASE_URL in production as absent", () => {
+      expect(() =>
+        loadDatabaseConfig({ NODE_ENV: "production", DATABASE_URL: PROD_URL, MIGRATION_DATABASE_URL: "   " }),
+      ).not.toThrow();
+    });
+
+    it("starts in production without MIGRATION_DATABASE_URL", () => {
+      expect(loadDatabaseConfig({ NODE_ENV: "production", DATABASE_URL: PROD_URL }).connectionString).toBe(PROD_URL);
+    });
+  });
 });

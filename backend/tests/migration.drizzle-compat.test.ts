@@ -13,7 +13,7 @@ import fs from "node:fs";
 import { readLocalMigrations } from "../src/db/migrations/journal";
 import { planMigrations } from "../src/db/migrations/plan";
 import { MIGRATION_SQL, MIGRATIONS_SCHEMA, MIGRATIONS_TABLE, runMigrations } from "../src/db/migrations/runner";
-import { FakeMigrationClient } from "./helpers/fake-migration-client";
+import { devConfig, FakeMigrationClient } from "./helpers/fake-migration-client";
 
 const VALID = path.join(__dirname, "fixtures", "migrations", "valid");
 
@@ -46,14 +46,7 @@ async function drizzleQueries(latestCreatedAt?: number): Promise<Captured[]> {
   return captured;
 }
 
-const config = {
-  connectionString: "postgresql://synthetic@localhost/synthetic",
-  database: "synthetic",
-  tls: false,
-  connectionTimeoutMillis: 1_000,
-  lockTimeoutMillis: 1_000,
-  applicationName: "test",
-};
+const config = devConfig;
 
 describe("compatibility with the installed drizzle-orm", () => {
   it("is checked against drizzle-orm 0.45.4", () => {

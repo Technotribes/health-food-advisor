@@ -1,14 +1,12 @@
 # Database Migrations (ST1-003)
 
-How the HFA backend creates, checks and applies PostgreSQL schema changes.
+How the HFA backend creates, checks and applies PostgreSQL schema changes, and how migration
+credentials are kept separate from the application's.
 
-**Status: implemented, not yet complete or merge-ready.** See [Status and outstanding
-items](#status-and-outstanding-items). In short: the unit and Drizzle-compatibility tests pass, but
-the 14 tests against a real PostgreSQL database have **not been run**. The branch also needs the
-latest `master` brought in, and Mohan's review and approval are still required.
-
-ST1-003 sets up the framework only. There are **no migrations yet**: `backend/drizzle` holds an empty
-journal, and the schema entry point is empty. ST1-004 adds the first real tables.
+**Status: ready for Mohan's review, not approved.** See [Status and outstanding
+items](#status-and-outstanding-items). ST1-003 sets up the framework only: there are **no
+migrations yet** (`backend/drizzle` holds an empty journal and the schema entry point is empty).
+ST1-004 adds the first real tables.
 
 ## Contents
 
@@ -16,6 +14,8 @@ journal, and the schema entry point is empty. ST1-004 adds the first real tables
 - [Approach](#approach)
 - [Files](#files)
 - [Configuration](#configuration)
+- [Database roles and credentials](#database-roles-and-credentials)
+- [Identity verification](#identity-verification)
 - [Commands](#commands)
 - [Creating a migration](#creating-a-migration)
 - [Applying migrations](#applying-migrations)
@@ -25,28 +25,27 @@ journal, and the schema entry point is empty. ST1-004 adds the first real tables
 - [Deployment](#deployment)
 - [Compatibility with Drizzle](#compatibility-with-drizzle)
 - [Testing](#testing)
+- [Neon: unverified behaviour](#neon-unverified-behaviour)
 - [Limitations and open items](#limitations-and-open-items)
 
 ## Status and outstanding items
 
-Verified on **2026-12-08**, offline (no database was contacted):
+Verified on **2026-12-09**. No Neon or shared database was contacted.
 
 | Check | Result |
 | --- | --- |
-| ST1-003 unit tests (config, journal, plan, runner, CLI) | **54 passed** |
-| Drizzle-compatibility tests (against the installed drizzle-orm 0.45.4) | **5 passed** |
-| Whole backend `pnpm test` | 124 passed, 0 failed, 16 skipped (the 14 below and the 2 opt-in ST1-002 Neon tests) |
+| Whole backend `pnpm test` (no database) | **210 passed, 0 failed, 22 skipped**. The skipped tests are the 20 real-database tests below (they need the disposable cluster) and the 2 opt-in ST1-002 Neon tests |
+| `pnpm test:migrations` against a **disposable local PostgreSQL 18.4 cluster** | **20 passed, 0 failed, 0 skipped** (the original 14 plus 6 identity tests) |
 | `pnpm typecheck`, `pnpm build`, `pnpm db:check` | Pass |
-| **14 tests against a real PostgreSQL database** (`pnpm test:migrations`) | **NOT RUN**: no local database credentials were available. They are reported as skipped, which does not mean passed |
 
-Before ST1-003 can be called complete:
+Outstanding before ST1-003 can be approved:
 
-| # | Outstanding | Who |
+| # | Item | Who |
 | --- | --- | --- |
-| 1 | Run the 14 real-database tests on a local throwaway database and get `14 passed` (setup in [Tests against a real database](#tests-against-a-real-database)). Until then, locking, rollback, `init` and the hand-off to Drizzle are proven only against an in-memory stand-in | Reviewer or developer with local PostgreSQL |
-| 2 | Bring the latest `origin/master` into this branch. It added the ST1-019 mobile app, and `pnpm-lock.yaml` changed on both sides (8 overlapping places). Resolve that file by running `pnpm install` after integrating, **not** by editing it by hand, then rerun `pnpm test`, `pnpm typecheck`, `pnpm build` and `pnpm db:check`. `origin/master` changes nothing under `backend/` | Developer (git) |
-| 3 | Observe the `[55P03]` table-lock timeout message in a real run. It is documented as expected but has not been seen | Reviewer |
-| 4 | **Mohan's review and approval** | Mohan Kumar |
+| 1 | **Mohan's review and approval** of the ST1-003 corrections | Mohan Kumar |
+| 2 | Mohan's decision on the **database marker** (`hfa.database_id` / `EXPECTED_DATABASE_ID`). It is implemented and enforced in production as instructed, but the marker itself must be provisioned by ST1-003A, which is not yet approved. **Until a marker is provisioned, production migrations refuse** with `identity_unverified` | Mohan Kumar |
+| 3 | The `[Verify]` items in [Neon: unverified behaviour](#neon-unverified-behaviour) need a separately authorised, read-only check | Mohan Kumar to authorise |
+| 4 | ST1-003A (role provisioning) specification approval, then provisioning, before ST1-004 | Mohan Kumar, then Esha |
 
 ## Approach
 
@@ -55,54 +54,141 @@ Approved by Mohan Kumar for ST1-003:
 | Decision | Choice |
 | --- | --- |
 | Tooling | **drizzle-kit 0.31.11** writes the SQL; a small **runner of our own** applies it. Drizzle ORM stays the single source of the schema (ADR-003) |
-| Direction | **Forward-only.** There are no down migrations. A failed run rolls back in one transaction; a mistake that was already applied is fixed with a new migration |
-| Connection | `MIGRATION_DATABASE_URL`, **required** in every environment, never falling back to `DATABASE_URL`. It must be a **direct** endpoint: Neon `-pooler` hosts are rejected |
-| Testing | A local throwaway PostgreSQL database. Never the shared Neon database |
+| Direction | **Forward-only.** No down migrations. A failed run rolls back in one transaction; a mistake already applied is fixed with a new migration |
+| Connection | `MIGRATION_DATABASE_URL`, **required** in every environment, never falling back to `DATABASE_URL`. A **direct** endpoint: Neon `-pooler` hosts are rejected |
+| Role separation | Verified from the **actual PostgreSQL identities** of the connections, never from URL strings. **Production rejects** identical migration and application roles; **development allows** them with a clear warning |
+| Application isolation | The production application **refuses to start** if `MIGRATION_DATABASE_URL` is in its environment |
+| Testing | A disposable local PostgreSQL cluster. Never the shared Neon database |
 
 **Why our own runner instead of `drizzle-kit migrate` or Drizzle's `migrate()`:** Drizzle's
 `migrate()` treats every migration newer than the last recorded one as pending. It does not check the
 recorded hashes, so an edited migration goes unnoticed, and a migration that arrives late with an
-older timestamp (for example from a merged branch) is silently skipped. It also takes no lock, and
-when a migration fails it does not say which one. The runner adds those checks. It keeps Drizzle's
-file format, its hashing and its history table, so Drizzle and drizzle-kit see the same history.
+older timestamp is silently skipped. It takes no lock, and does not say which migration failed. The
+runner adds those checks and the identity verification, while keeping Drizzle's file format, hashing
+and history table, so Drizzle and drizzle-kit see the same history.
 
 ## Files
 
 | Path | Purpose |
 | --- | --- |
-| `backend/drizzle.config.ts` | drizzle-kit settings: PostgreSQL, schema entry point, output folder `./drizzle`, timestamp file names, Drizzle's history table. **No credentials**: generating SQL never needs a database |
+| `backend/drizzle.config.ts` | drizzle-kit settings. **No credentials**: generating SQL never needs a database |
 | `backend/src/db/schema/index.ts` | Drizzle schema entry point. Empty until ST1-004 |
-| `backend/drizzle/` | **The migration folder**: `<name>.sql` files, plus `meta/_journal.json` (the ordered list) and one `meta/<timestamp>_snapshot.json` per migration. Outside `src/`, so it is not compiled |
-| `backend/src/config/migration.ts` | `loadMigrationConfig()`: reads and validates the migration settings |
+| `backend/drizzle/` | **The migration folder**: `<name>.sql` files, `meta/_journal.json` and one `meta/<timestamp>_snapshot.json` per migration. Outside `src/`, so not compiled |
+| `backend/src/config/migration.ts` | `loadMigrationConfig()`: migration settings (migration-only) |
+| `backend/src/db/migrations/connection.ts` | Shared connection helpers, safe error messages, timeouts and cleanup (migration-only) |
+| `backend/src/db/migrations/identity.ts` | Role and target identity verification (migration-only) |
 | `backend/src/db/migrations/journal.ts` | Reads and checks the migration folder (no database) |
 | `backend/src/db/migrations/plan.ts` | Compares the folder with the recorded history (no database) |
-| `backend/src/db/migrations/runner.ts` | Connects, locks, checks, applies, reports status |
+| `backend/src/db/migrations/runner.ts` | Connects, verifies identity, locks, checks, applies, reports status |
 | `backend/src/db/migrations/cli.ts` | Command line: `migrate`, `init`, `status` |
 | `backend/tests/fixtures/migrations/` | **Test-only** migrations. Never copied into `backend/drizzle` |
 
 ## Configuration
 
-Settings come from the environment. Locally, put them in `backend/.env`, which git ignores. Hosted
-environments use the platform's secret settings.
+Locally, settings go in `backend/.env` (git-ignored). Hosted environments use the platform's secret
+settings.
 
-| Variable | Required | Default | Rules |
+**Migration step** (`db:status`, `db:migrate`, `db:init`, `db:migrate:dist`):
+
+| Variable | Development | Production | Purpose and rules |
 | --- | --- | --- | --- |
-| `MIGRATION_DATABASE_URL` | **Yes**, for `db:status`, `db:migrate`, `db:init` and `db:migrate:dist` | none | Same rules as `DATABASE_URL`: `postgres://` or `postgresql://`, with user, host and database name; in production it must request TLS and must not be local. **Must not be a pooled endpoint** (no `-pooler` in the host). `DATABASE_URL` is never used instead |
-| `MIGRATION_LOCK_TIMEOUT_MS` | No | `60000` | Whole number, 1000–600000. How long to wait for another migration run to finish |
+| `MIGRATION_DATABASE_URL` | **Required** | **Required** | The migration connection (migrations role). Same URL rules as `DATABASE_URL`; production needs TLS and a non-local host. **Direct endpoint only** (no `-pooler`). Never replaced by `DATABASE_URL` |
+| `DATABASE_URL` | Optional | **Required** | Used by the migration step **only** for a short-lived, read-only probe that reads the application connection's identity. Never used to run migrations |
+| `EXPECTED_DATABASE_ID` | Optional | **Required** | The database marker every connection must report (see [Identity verification](#identity-verification)). 8-128 characters of letters, digits, `.`, `_`, `:` or `-`; a UUID is recommended. Not secret |
+| `MIGRATION_LOCK_TIMEOUT_MS` | Optional | Optional | Default `60000`, range 1000-600000. How long to wait for another migration run |
 
-The `NODE_ENV=production` rules are the same as for `DATABASE_URL` (see
-[database-connection.md](database-connection.md#environment-variables)).
+**Application** (the API server): reads **only** `DATABASE_URL`. In production it **refuses to start**
+if `MIGRATION_DATABASE_URL` is present in its environment (`MIGRATION_DATABASE_URL must not be set
+in the application's environment in production`). Outside production the variable may be present,
+because a developer's `.env` holds both; the application still never reads it.
 
-**Why a direct endpoint:** the runner holds a session-level lock for the whole run. Neon's pooler
-(transaction pooling) can hand each statement to a different server connection, so the lock would not
-protect anything. Use the project's direct host, the one without `-pooler`.
+**Why a direct endpoint:** the runner holds a session-level advisory lock for the whole run. A
+transaction-mode pooler can hand each statement to a different server connection, so the lock would
+not protect anything.
 
-**Which role:** until the separate `migrations` role exists (ST1-006 / ST1-007, RLS-04), use the
-development credential approved for this purpose. Once it exists, `MIGRATION_DATABASE_URL` must use
-the `migrations` role and `DATABASE_URL` the `app` role, which cannot change the schema.
+Connection strings contain passwords. They belong only in `backend/.env` or a secret manager, never
+in source control, logs, tickets or command lines.
 
-The URL contains the password. It belongs only in `backend/.env` or a secret manager, never in source
-control, logs, tickets or command lines.
+## Database roles and credentials
+
+The architecture requires separate database roles (Spec v1.2: "app (no DDL), worker, migrations").
+ST1-003 **enforces the boundary in configuration, code and the migration step**; the roles themselves
+and their database privileges are created by **ST1-003A**, which is not yet approved.
+
+| Role (proposed name, ST1-003A) | Used by | Connection | Responsibilities | Must never |
+| --- | --- | --- | --- | --- |
+| migrations (`hfa_migrations`) | The migration step only | `MIGRATION_DATABASE_URL`, direct | Owns the schema objects and the migration history; runs schema changes (DDL) | Be used by the API or worker; be a superuser |
+| app (`hfa_app`) | The API server | `DATABASE_URL`, pooled | Reads and writes application data | Hold **any schema-changing privilege** (CREATE, ALTER, DROP, TRUNCATE, REFERENCES, TRIGGER), own objects, access the migration history, or be able to switch to the migrations role |
+| worker (`hfa_worker`) | Background jobs (ST1-017) | its own URL (proposed `WORKER_DATABASE_URL`), direct | Only the data its approved jobs need | Hold schema-changing privileges or broad application-wide access |
+
+**Credentials that must never reach the application or worker processes:**
+`MIGRATION_DATABASE_URL`, any administrator or owner credential, and (from ST1-003A) the password
+of the migrations role. The production API enforces the first by refusing to start.
+
+**What ST1-003 enforces today:**
+
+| Boundary | Enforced by |
+| --- | --- |
+| `MIGRATION_DATABASE_URL` mandatory, no fallback | `loadMigrationConfig`; tests in `migration.config.test.ts`, `migration.cli.test.ts` |
+| The application never uses migration credentials | `loadDatabaseConfig` reads only `DATABASE_URL`; production refuses if `MIGRATION_DATABASE_URL` is present; tests in `database.config.test.ts` |
+| Application code never imports migration code, and migration code never uses the application's loaders or pool | `tests/architecture.boundary.test.ts` |
+| The migration and application roles really differ (production) | [Identity verification](#identity-verification) |
+
+## Identity verification
+
+Before taking the lock, reading the history or starting a transaction, every migration command
+(`migrate`, `init`, `status`) verifies the **actual PostgreSQL identities** of two connections: its
+own migration connection, and a short-lived, read-only probe opened with `DATABASE_URL`. The probe
+runs **only in the migration process**; the application never runs it and never receives migration
+credentials. URL strings are never compared.
+
+Two **independent** checks are made.
+
+**1. Target identity: do both connections reach the same logical database/environment?**
+
+| Evidence | Query | What it can prove |
+| --- | --- | --- |
+| Cluster lineage | `select system_identifier::text from pg_control_system()` | **Different values prove different clusters.** Equal values do **not** prove the same live server: replicas, backups, restores and copies share it |
+| Database name | `select current_database()` | Different names prove different databases. Equal names prove nothing on their own |
+| Database marker | `select current_setting('hfa.database_id', true)` | Each connection must report exactly `EXPECTED_DATABASE_ID`. This is the only evidence for **"Same logical database/environment verified"**, and only while marker uniqueness is maintained (below) |
+
+**2. Role separation**, compared only when the target check allows it: `session_user` (the
+authenticated login role) and `current_user` (the effective role, which differs after `SET ROLE`) on
+both connections. The roles conflict if any login or effective role is shared between the two sides,
+**or** if the application's roles are members of the migration roles
+(`pg_has_role(..., 'MEMBER')`), because the application could then `SET ROLE` into them.
+
+**Decisions** (exit code 1 for every production refusal; the message ends "Nothing was changed"):
+
+| Situation | Production | Development |
+| --- | --- | --- |
+| Configuration: `MIGRATION_DATABASE_URL`, `DATABASE_URL` or `EXPECTED_DATABASE_ID` missing or invalid | Configuration error, before connecting | Only `MIGRATION_DATABASE_URL` is required; the rest produce warnings |
+| Migration connection fails, or its identity query fails or times out | `connection` (fatal) | `connection` (fatal) |
+| Application probe fails (cannot connect, query fails or times out) or `DATABASE_URL` absent | **`role_unverified`** | Warning, continue |
+| Different cluster identity, different database name, or a marker that does not equal `EXPECTED_DATABASE_ID` | **`target_mismatch`** | Warning, continue |
+| Marker missing or unreadable on either connection, or cluster identity unreadable | **`identity_unverified`** | Warning, continue |
+| Target verified, roles identical (or the application can switch to the migration role) | **`role_conflict`** | Warning, continue |
+| Target verified, role membership could not be checked | **`role_unverified`** | Warning, continue |
+| Target verified (markers equal `EXPECTED_DATABASE_ID`), roles separate | **Continue** (the only passing case) | Continue |
+| Development only: same cluster lineage and database name, no matching marker | — | Warning ("live server not proven"), continue |
+
+Development continues after a warning, but **production is never weakened by it**. Warnings and
+refusals never contain role names, URLs, cluster identifiers or marker values.
+
+**The database marker** (proposal pending Mohan's decision; provisioning belongs to ST1-003A):
+
+- An administrator sets it per environment: `ALTER DATABASE <db> SET hfa.database_id = '<uuid>'`.
+  On PostgreSQL 15+ this needs a superuser or a role granted
+  `GRANT SET ON PARAMETER hfa.database_id` (verified on the disposable cluster). Every role can read it.
+- Each environment's release step is configured with that value as `EXPECTED_DATABASE_ID`.
+- **Duplicate markers cannot be detected from the two connections alone.** Branch creation, backup
+  restores and clones copy the marker. Uniqueness depends on procedure: **after any branch creation,
+  restore or clone, regenerate the copy's marker and verify it before any process uses the copy.**
+  A copy that still carries its parent's marker fails the check against its own environment's
+  `EXPECTED_DATABASE_ID`.
+- In plain PostgreSQL, `CREATE DATABASE ... TEMPLATE` does **not** copy the marker (database-level
+  settings are not copied), so such a copy reports it as missing until re-marked (verified).
+- The marker establishes the same **logical** database/environment, never the same physical server.
 
 ## Commands
 
@@ -112,317 +198,273 @@ Run from `backend/`:
 | --- | --- | --- |
 | `pnpm db:generate <name>` | Writes a migration for the changes in the Drizzle schema | None |
 | `pnpm db:generate:custom <name>` | Writes an empty migration for hand-written SQL | None |
-| `pnpm db:check` | `drizzle-kit check`: checks the migration folder and snapshots for consistency | None |
-| `pnpm db:status` | Lists every migration as applied, pending or in conflict | Reads only |
-| `pnpm db:migrate` | Applies all pending migrations | Writes |
+| `pnpm db:check` | `drizzle-kit check`: checks the migration folder and snapshots | None |
+| `pnpm db:status` | Identity checks, then lists every migration as applied, pending or in conflict | Reads only |
+| `pnpm db:migrate` | Identity checks, then applies all pending migrations | Writes |
 | `pnpm db:init` | Like `db:migrate`, but refuses unless the database has no migration history | Writes |
-| `pnpm db:migrate:dist` | `node dist/db/migrations/cli.js migrate`: the compiled runner, for deployments. Needs `pnpm build` first | Writes |
+| `pnpm db:migrate:dist` | The compiled runner (`node dist/db/migrations/cli.js migrate`), for deployments. Needs `pnpm build` first | Writes |
+| `pnpm test:migrations` | The real-database tests; see [Testing](#testing) | Disposable cluster only |
 
-`db:status`, `db:migrate` and `db:init` load `backend/.env` (like `pnpm dev`). `db:migrate:dist`
-does not: it expects the environment to be set by the platform.
-
-**Exit codes**
+`db:status`, `db:migrate` and `db:init` load `backend/.env`. `db:migrate:dist` does not: the platform
+sets the environment.
 
 | Command | 0 | 1 | 2 |
 | --- | --- | --- | --- |
-| `db:status` | Up to date | Any problem: settings, folder, connection, or a history conflict | Migrations are pending |
+| `db:status` | Up to date | Any problem: settings, folder, connection, identity refusal, history conflict | Migrations pending |
 | `db:migrate`, `db:init`, `db:migrate:dist` | Done (including "nothing to apply") | Failed; see the message | — |
 
-**Never use `drizzle-kit push`** (or `drizzle-kit migrate`) on a shared database. `push` changes the
-schema without a migration file or a history record. There is no script for either.
+**Never use `drizzle-kit push`** (or `drizzle-kit migrate`) on a shared database. There is no script
+for either.
 
 ## Creating a migration
 
 1. Change the Drizzle schema under `backend/src/db/schema/` (from ST1-004 on).
-2. Generate the SQL, giving a short snake_case description:
-   ```
-   pnpm db:generate add_meal_logs
-   ```
-   A name is required: without one, drizzle-kit stops with an error and writes nothing.
+2. Generate the SQL with a short snake_case description: `pnpm db:generate add_meal_logs`. A name is
+   required: without one, drizzle-kit stops with an error and writes nothing.
 3. Read the generated SQL. Change it only before it has been applied anywhere shared.
-4. Commit **all three** together: the `.sql` file, the updated `meta/_journal.json` and the new
-   `meta/<timestamp>_snapshot.json`. drizzle-kit needs the snapshots to work out the next migration.
+4. Commit **all three** together: the `.sql` file, `meta/_journal.json` and the new
+   `meta/<timestamp>_snapshot.json`.
 
-For a change Drizzle cannot express (data backfill, a function, a custom index), create an empty
-migration and write the SQL by hand:
-
-```
-pnpm db:generate:custom backfill_meal_totals
-```
-
-Separate statements with a line containing `--> statement-breakpoint`, as generated files do.
+For SQL Drizzle cannot express, `pnpm db:generate:custom <name>` creates an empty migration. Separate
+statements with a line containing `--> statement-breakpoint`.
 
 ### Naming and order
 
-- Files are named `YYYYMMDDHHMMSS_<description>.sql`, with the time in UTC, for example
-  `20261209103000_add_meal_logs.sql`. drizzle-kit writes this (`migrations.prefix: "timestamp"`).
-- The runner rejects any name that does not match `YYYYMMDDHHMMSS_snake_case`, such as drizzle-kit's
-  index style (`0000_brave_hulk`) or upper-case letters.
-- The **description must say what the migration does**. The runner can check only the format, so
-  this is checked in code review. Always pass a name: drizzle-kit's made-up names (for example
-  `clear_wrecker`) pass the format check.
-- **Order comes from the journal's `when` timestamps**, never from sorting file names. Each must be
-  later than the one before; the runner refuses the folder otherwise.
+- Files are named `YYYYMMDDHHMMSS_<description>.sql` (UTC). The runner rejects other formats.
+- The **description must say what the migration does**; the format is checked by the runner, the
+  meaning in code review.
+- **Order comes from the journal's `when` timestamps**, never from file names, and must strictly
+  increase.
 
 ### Rules
 
-- **Never edit, rename or delete a migration that has been applied** to any shared database. The
-  runner detects the edit (hash mismatch) and refuses to run. Fix it with a new migration.
-- A migration that has never been applied anywhere shared may be edited or regenerated.
-- Keep migrations free of real user data. Test-only migrations live in
-  `backend/tests/fixtures/migrations/` and never go into `backend/drizzle/`.
+- **Never edit, rename or delete a migration that has been applied** to a shared database. The runner
+  detects the edit (hash mismatch) and refuses. Fix it with a new migration.
+- Keep migrations free of real user data. Test-only migrations stay in `backend/tests/fixtures/`.
 
 ## Applying migrations
 
-### A fresh database
+**A fresh database:** set `MIGRATION_DATABASE_URL` (direct endpoint) and, in production,
+`DATABASE_URL` and `EXPECTED_DATABASE_ID`. Run `pnpm db:status` (all pending, exit 2), then
+`pnpm db:init`, then `pnpm db:status` again (`0 pending, 0 problem(s)`, exit 0). No manual database
+changes are needed: the runner creates its history table itself.
 
-1. Create the empty database (for development: the approved development database; never production
-   without approval).
-2. Set `MIGRATION_DATABASE_URL` to its **direct** endpoint.
-3. Run `pnpm db:status`. A fresh database shows every migration as pending (exit code 2).
-4. Run `pnpm db:init`. It refuses if any migration is already recorded, so it cannot be run against an
-   existing database by mistake.
-5. Run `pnpm db:status` again. It should end with `0 pending, 0 problem(s)` and exit with 0.
+**An existing database:** `pnpm db:status`, then `pnpm db:migrate`. Running it again prints
+`nothing to apply`.
 
-No manual database changes are needed: the runner creates its history table itself.
-
-### An existing database
-
-Run `pnpm db:status` to see what will happen, then `pnpm db:migrate`. Running `db:migrate` again
-does nothing and prints `nothing to apply`.
-
-### Status output
+**Status output:**
 
 ```
 [migrations] database "hfa_dev"
+[migrations] target: Same logical database/environment verified
+[migrations] roles: separate
   applied             20261209103000_add_meal_logs
   pending             20261210090000_add_meal_totals
 [migrations] 1 applied, 1 pending, 0 problem(s)
 ```
 
-Other states are `CHANGED AFTER APPLY`, `OUT OF ORDER` and `UNKNOWN (no file)`. Each problem is also
-printed as an error line. The database name is the only connection detail shown.
-
 ## What the runner checks
 
 `migrate` and `init` go through these steps in order. Anything that fails stops the run before
-step 6 changes the database.
+step 7 changes the database.
 
-1. **Read the folder** (no database): `meta/_journal.json` must exist and be valid, `idx` must count
-   0, 1, 2…, names must match the format, each `.sql` file must exist, no name may appear twice, and
-   `when` must strictly increase. Files are then read, split on `--> statement-breakpoint` and hashed
-   (SHA-256) by **Drizzle's own reader**, so the result is exactly what Drizzle itself would apply.
-2. **Connect** with one dedicated connection (not the app's pool), reported to PostgreSQL as
-   `application_name=hfa-migrations`.
-3. **Take the lock**: `pg_try_advisory_lock` on a fixed key, retried every second. If another run
-   holds it for longer than `MIGRATION_LOCK_TIMEOUT_MS`, the run stops and changes nothing.
-4. **Read the history** from `drizzle.__drizzle_migrations`, if that table exists.
-5. **Compare** each recorded row with the local files, matched by `created_at` (the journal `when`):
+1. **Read the folder** (no database): journal valid, `idx` 0, 1, 2…, names in format, files present,
+   no duplicates, `when` strictly increasing. Files are read, split and hashed by **Drizzle's own
+   reader**.
+2. **Connect** with one dedicated connection (`application_name=hfa-migrations`).
+3. **Verify identity** ([Identity verification](#identity-verification)). A production refusal happens
+   here: **before any lock, history read or transaction**.
+4. **Take the lock**: `pg_try_advisory_lock` on a fixed key, retried every second up to
+   `MIGRATION_LOCK_TIMEOUT_MS`.
+5. **Read the history** from `drizzle.__drizzle_migrations`, if it exists.
+6. **Compare** each recorded row with the local files:
 
    | State | Meaning | Result |
    | --- | --- | --- |
-   | applied | Recorded, and the file's hash matches | OK |
+   | applied | Recorded, hash matches | OK |
    | pending | Not recorded, newer than every recorded migration | Will be applied |
-   | changed after apply | Recorded with a different hash: the file was edited | **Refused** |
-   | out of order | Not recorded, but older than a recorded migration | **Refused** (Drizzle would skip it) |
-   | unknown | Recorded, but no local file: the database is ahead of the code | **Refused** |
+   | changed after apply | Recorded with a different hash | **Refused** |
+   | out of order | Not recorded, older than a recorded migration | **Refused** (Drizzle would skip it) |
+   | unknown | Recorded, no local file (database ahead of the code) | **Refused** |
    | recorded twice | Two history rows for one migration | **Refused** |
 
-   All problems are listed together. `init` also refuses here if any migration is recorded.
-6. **Apply** all pending migrations in **one transaction**:
-   `BEGIN`, a 10-second limit on waiting for table locks (`SET LOCAL lock_timeout = '10s'`, so a
-   migration cannot hold up live queries for long), create the history schema and table if missing,
-   then for each migration run its statements in order and record `(hash, created_at)`, then `COMMIT`.
-7. **Verify**: read the history again and confirm it matches the files.
-8. **Release** the lock and close the connection, also after a failure. If the process dies, PostgreSQL
-   releases the lock when the connection ends.
+7. **Apply** all pending migrations in **one transaction** (`BEGIN`, `SET LOCAL lock_timeout = '10s'`,
+   history schema and table if missing, each statement in order, a history row per migration,
+   `COMMIT`).
+8. **Verify** the history matches the files.
+9. **Clean up on every path**: release the lock only if it was taken, then close the connection.
+   Cleanup never throws and is time-limited, so it can neither hide the original error nor hang the
+   release step.
 
-`status` runs steps 1, 2, 4 and 5 only. It takes no lock and creates nothing, not even the history
-table, so it is safe on any database.
+`status` runs steps 1, 2, 3, 5 and 6 only: no lock, nothing created.
+
+**Connection cleanup**, based on the installed `pg` 8.23.1 source: `end()` resolves and never rejects;
+after a failed connect it resolves at once (socket closed) or when the socket closes; with a query
+still running it destroys the socket. The runner wraps every close in a 2-second limit and logs
+`warning: a database connection did not close cleanly` if it is hit. Identity queries have a
+5-second limit; a timeout on the migration connection stops the run. The probe connection is closed
+on every path, including failed connects and timeouts.
 
 ## Failures and recovery
 
-**A failed run changes nothing.** All pending migrations share one transaction, so if any statement
-fails, every migration in that run is rolled back, including the ones before it, and nothing is
-recorded. Fix the cause and run `pnpm db:migrate` again. There is nothing to clean up by hand.
+**A failed run changes nothing.** All pending migrations share one transaction. Fix the cause and run
+again; there is nothing to clean up by hand. Never repair a failure by dropping tables, deleting data
+or editing `drizzle.__drizzle_migrations`.
 
-Never repair a failure by dropping tables, deleting data, or editing `drizzle.__drizzle_migrations`.
-If the history itself looks wrong, stop and ask the reviewer.
-
-| Message (after `[migrations] migrate failed:`) | Cause | What to do |
+| Message (after `[migrations] <command> failed:`) | Cause | What to do |
 | --- | --- | --- |
-| `Invalid migration configuration: MIGRATION_DATABASE_URL is required` (and other settings problems) | Settings | Set the variable; see [Configuration](#configuration). `DATABASE_URL` is never used instead |
+| `Invalid migration configuration: …` | Missing or invalid settings | See [Configuration](#configuration). `DATABASE_URL` is never used in place of `MIGRATION_DATABASE_URL` |
 | `… must use a direct (non-pooled) endpoint …` | `-pooler` host | Use the direct host |
-| `Invalid migration folder: …` | Journal or files (name, order, missing file) | Fix the folder; never edit applied migrations |
-| `PostgreSQL rejected the credentials …`, `Could not reach the PostgreSQL server …`, `Timed out connecting …` and so on | Connection | Same causes as in [database-connection.md](database-connection.md#errors-and-troubleshooting); the messages name `MIGRATION_DATABASE_URL` |
-| `Another migration run held the lock for over N ms; nothing was changed` | Another run (deploy, colleague, CI) is migrating | Wait and run again. To see who holds it, look for `application_name = 'hfa-migrations'` in `pg_stat_activity`. Ending another session needs the reviewer's approval |
-| `Migration history does not match the migration files; nothing was changed: …` | One of the refused states above | See the next table |
-| `Database is not fresh: N migration(s) already recorded. Use db:migrate instead` | `db:init` on an existing database | Use `pnpm db:migrate` |
-| `Migration <name> failed at statement X of Y: [code] message. The transaction was rolled back; no migrations were applied` | That SQL statement failed | Fix the migration (allowed, since it was never applied here; but if it was already applied elsewhere, add a new migration instead) and run again |
-| `… [55P03] … lock …` in the message above | A table was locked by live traffic for more than 10 seconds (expected; not yet observed in a real run) | Run again at a quieter time |
-| `… [22xxx] data exception (message withheld: it can contain row values) …` | A value in existing data could not be converted or stored (class 22, for example `22P02` or `22003`) | Find the offending rows with a query you run yourself, fix the data or the migration, and run again |
-| `Could not record migration <name>: …` | Writing the history row failed | Rolled back; check the role's permissions on schema `drizzle` |
-| `Migrations were committed but the history does not match the files afterwards; run db:status` | Something changed the history during the run | Run `pnpm db:status` and report it; do not re-run blindly |
+| `Invalid migration folder: …` | Journal or files | Fix the folder; never edit applied migrations |
+| `PostgreSQL rejected the credentials …`, `Could not reach …`, `Timed out connecting …` | Migration connection | See [database-connection.md](database-connection.md#errors-and-troubleshooting); messages name `MIGRATION_DATABASE_URL` |
+| `Could not read the migration connection's identity: …` | The migration connection failed or did not respond during identity checks | Check the connection; run again |
+| `Could not verify the application's PostgreSQL role (…)` (`role_unverified`) | Production: `DATABASE_URL` probe failed or role membership not checkable | Check `DATABASE_URL` and that the application role can connect |
+| `… do not reach the same logical database/environment (…)` (`target_mismatch`) | Different cluster, database or marker | Point both variables at the same database; check `EXPECTED_DATABASE_ID` |
+| `Could not verify that … reach the same logical database/environment (…)` (`identity_unverified`) | Marker missing or unreadable, or cluster identity unreadable | Provision or regenerate the marker (ST1-003A); see the Neon items |
+| `… use the same PostgreSQL role, or the application role can switch to the migration role …` (`role_conflict`) | Production with one role for both, or the app role a member of the migrations role | Use the dedicated migrations role (ST1-003A) |
+| `Another migration run held the lock for over N ms; nothing was changed` | Another run is migrating | Wait and run again |
+| `Migration history does not match the migration files; nothing was changed: …` | A refused state | See the next table |
+| `Database is not fresh: …` | `db:init` on an existing database | Use `pnpm db:migrate` |
+| `Migration <name> failed at statement X of Y: [code] message. The transaction was rolled back; no migrations were applied` | That SQL statement failed | Fix the migration (only if it was never applied elsewhere) and run again |
+| `… [22xxx] data exception (message withheld: it can contain row values) …` | Existing data could not be converted | Find the rows yourself, fix data or migration |
+| `… [55P03] …` | A table was locked by live traffic for more than 10 seconds (expected; not yet observed in a real run) | Run again later |
+| `Could not record migration <name>: …` | Writing the history row failed | Check the role's permissions on schema `drizzle` |
+| `Migrations were committed but the history does not match …` | The history changed during the run | Run `pnpm db:status` and report it |
 
-**History conflicts**
-
-| Problem | How to recover |
+| History problem | How to recover |
 | --- | --- |
-| `<name> was changed after it was applied (hash mismatch)` | Restore the applied version of the file from git (`git log -- backend/drizzle/<name>.sql`) and put the change in a new migration |
-| `<name> is not applied but is older than the latest applied migration` | This migration was generated before one that is already applied (usually a branch merge). If it has not been applied to any shared database, remove its `.sql` file, its snapshot and its journal entry, then generate it again so it gets a newer timestamp. Then run `pnpm db:check` |
-| `N applied migration(s) have no local file (the database is ahead of this code)` | The database was migrated from newer code. Update your branch; do not run older code's migrations against it |
-| `<name> is recorded N times in the migration history` | Not expected with this runner, which locks. Report it to the reviewer; do not delete rows yourself |
+| `<name> was changed after it was applied` | Restore the applied file from git; put the change in a new migration |
+| `<name> is not applied but is older than the latest applied migration` | If it was never applied to a shared database, remove its `.sql`, snapshot and journal entry, regenerate it, then run `pnpm db:check` |
+| `N applied migration(s) have no local file` | The database was migrated by newer code; update your branch |
+| `<name> is recorded N times …` | Not expected; report it, do not delete rows |
 
-**Statements that cannot run in a transaction**, such as `CREATE INDEX CONCURRENTLY`, fail with this
-runner. Use a normal `CREATE INDEX` while tables are small. For a large table, agree a separate,
-reviewed procedure first.
+**Statements that cannot run in a transaction** (`CREATE INDEX CONCURRENTLY`) are not supported.
 
-### What error messages never contain
-
-- The connection URL, host, user name or password.
-- PostgreSQL's `detail`, `hint` or `where` fields, or any SQL parameter values. From ST1-004 on,
-  `detail` can contain row values, including health data. Only the error code and its main message
-  are shown.
-- The main message of a **class 22 (data exception)** error. Those messages quote the offending value
-  (for example `invalid input syntax for type integer: "…"`), which can be row data. Only the code is
-  shown.
-- The name `DATABASE_URL`: connection errors, including a connection lost part-way through a run,
-  name `MIGRATION_DATABASE_URL`, the variable migrations actually use.
-- The message of an unexpected (non-database) error: only its type is printed, for example
-  `migrate failed with an unexpected TypeError`.
+**Error messages never contain:** connection URLs, hosts, user names or passwords; role names,
+cluster identifiers or marker values; PostgreSQL `detail`, `hint` or `where` fields or SQL parameter
+values; the main message of class 22 errors; the message of an unexpected non-database error (only
+its type).
 
 ## Working on branches
 
-Two branches that both add migrations conflict in `meta/_journal.json`, which is intended. To
-resolve it, keep the other branch's migrations as they are, remove your own **unapplied** migration
-(its `.sql` file, snapshot and journal entry), merge, then run `pnpm db:generate <name>` again so your
-migration comes last. `pnpm db:check` confirms the folder is consistent. If a late migration slips
-through, the runner refuses it as **out of order** rather than skipping it.
+Two branches that both add migrations conflict in `meta/_journal.json`. Keep the other branch's
+migrations, remove your own **unapplied** migration, merge, then run `pnpm db:generate <name>` again.
+`pnpm db:check` confirms the folder. A late migration is refused as **out of order**, never skipped.
 
 ## Deployment
 
-- Run migrations **before** starting the new version of the app, as a separate step:
-  `pnpm build`, then `pnpm db:migrate:dist` with `MIGRATION_DATABASE_URL` set by the platform. It
-  exits 0 on success and 1 on failure, so the deploy can stop on failure. Then start the app.
-- The deployed bundle must include the **`backend/drizzle/`** folder next to `dist/`: the runner reads
-  it from `dist/db/migrations/../../../drizzle`, which is `backend/drizzle`.
-- Several instances or deploys starting at once are safe: the lock lets one run apply and the others
-  wait, then find nothing to do.
-- Production needs a direct endpoint with TLS (`sslmode=verify-full`) and, once it exists, the
-  `migrations` role. Deployment and CI wiring belong to later tasks.
+- Run migrations as a **separate release step before** starting the new application version:
+  `pnpm build`, then `pnpm db:migrate:dist`.
+- The release step's environment: `MIGRATION_DATABASE_URL` (migrations role, direct endpoint, TLS),
+  `DATABASE_URL` (for the read-only role probe) and `EXPECTED_DATABASE_ID`.
+- The application's environment: `DATABASE_URL` only. **Never** `MIGRATION_DATABASE_URL`: the
+  production application refuses to start if it is present.
+- The bundle must include `backend/drizzle/` next to `dist/`.
+- Concurrent deploys are safe: the lock lets one run apply; the others wait, then find nothing to do.
 
 ## Compatibility with Drizzle
 
-The runner relies on Drizzle for the parts that must match exactly. It uses Drizzle's own reader
-(`readMigrationFiles` from `drizzle-orm/migrator`) for parsing, splitting, hashing and timestamps, and
-Drizzle's history table, `drizzle.__drizzle_migrations` (`id`, `hash`, `created_at`).
-
-`backend/tests/migration.drizzle-compat.test.ts` checks this against the installed drizzle-orm. It runs
-Drizzle's own migration logic against a recording stand-in (nothing executes) and checks:
-
-- the installed version is drizzle-orm 0.45.4;
-- the runner creates the same history schema and table;
-- for a fresh database, the runner sends the same statements and records the same `(hash, created_at)`
-  values in the same order;
-- with a consistent history, the runner picks the same pending migrations Drizzle would.
-
-When upgrading `drizzle-orm` or `drizzle-kit`, the version test fails on purpose. Re-check the
-runner against the new version, then update the expected version. Do not adopt drizzle-kit 1.0 (beta at
-the time of writing), which changes the migration folder layout, without a review.
+The runner uses Drizzle's own reader (`readMigrationFiles`) and history table
+(`drizzle.__drizzle_migrations`). `backend/tests/migration.drizzle-compat.test.ts` checks against the
+installed drizzle-orm 0.45.4 that the runner creates the same history table, sends the same
+statements, records the same values and picks the same pending migrations. The version test fails on
+purpose after an upgrade: re-check, then update it. Do not adopt drizzle-kit 1.0 (beta) without a
+review.
 
 ## Testing
 
-**Unit and compatibility tests** (part of `pnpm test`, no database). All **passed** on 2026-12-08:
+**Unit, compatibility and architecture tests** (part of `pnpm test`, no database). All passed on
+2026-12-09:
 
 | File | Tests | Covers |
 | --- | --- | --- |
-| `backend/tests/migration.config.test.ts` | 8 | Required variable with no fallback, pooled endpoints rejected, URL and production rules, lock timeout range, no secrets in messages |
-| `backend/tests/migration.journal.test.ts` | 6 | Folder checks: journal, order, numbering, names, duplicates, missing files; Drizzle's hashes |
-| `backend/tests/migration.plan.test.ts` | 9 | Every state in [What the runner checks](#what-the-runner-checks) |
-| `backend/tests/migration.runner.test.ts` | 20 | One transaction under the lock, rollback and error naming, no `detail`, class 22 message or secret in messages, `init`, lock wait and timeout, connection errors (including part-way), read-only status. Uses an in-memory stand-in for PostgreSQL |
+| `backend/tests/migration.config.test.ts` | 17 | Required `MIGRATION_DATABASE_URL` with no fallback; `DATABASE_URL` only as the probe target; production requirements (`DATABASE_URL`, `EXPECTED_DATABASE_ID`, TLS); development behaviour; no secrets in messages |
+| `backend/tests/database.config.test.ts` | 34 | Application settings, including: the application never uses `MIGRATION_DATABASE_URL`; production refuses when it is present; development allows it |
+| `backend/tests/migration.identity.test.ts` | 57 | Identity queries; permission-denied `pg_control_system()` and marker (unit-tested, never by changing a real server); target check; `session_user` / `current_user` and `SET ROLE` membership; every production refusal and development warning; probe and migration cleanup on every path; refusal before lock, history read or `BEGIN` |
+| `backend/tests/architecture.boundary.test.ts` | 14 | Import and usage boundaries on the real sources, plus proof that each rule catches a violation in a temporary source tree |
+| `backend/tests/migration.journal.test.ts` | 6 | Folder checks; Drizzle's hashes |
+| `backend/tests/migration.plan.test.ts` | 9 | Every history state |
+| `backend/tests/migration.runner.test.ts` | 20 | One transaction under the lock, rollback, error naming, `init`, lock wait and timeout, connection errors, read-only status |
 | `backend/tests/migration.cli.test.ts` | 11 | Exit codes and output |
 | `backend/tests/migration.drizzle-compat.test.ts` | 5 | See [Compatibility with Drizzle](#compatibility-with-drizzle) |
 
 ### Tests against a real database
 
-`backend/tests/migrations.integration.test.ts` runs the framework against a **local throwaway
-PostgreSQL database only, never Neon**. **Status: not run yet**, because no local database
-credentials were available when it was written. Until someone runs it as below, real-database
-behaviour is covered only by the unit and compatibility tests.
+`backend/tests/migrations.integration.test.ts`: **20 passed, 0 failed, 0 skipped** on 2026-12-09
+against a disposable local PostgreSQL 18.4 cluster (localhost:55432). The original 14 tests cover
+fresh initialisation, repeat runs, partial migration, transactional rollback and recovery, edited,
+out-of-order and unknown history, `init`, **advisory-lock concurrency**, **lock timeout**, custom
+migrations, the hand-off with Drizzle's own `migrate()`, the command line and safe password errors.
+Six identity tests cover: same role on the same database; different roles on the same database;
+same cluster lineage but different databases; matching markers; marker mismatch; marker
+regeneration after a simulated copy. Production refusals cannot run against a local server
+(production rejects local hosts) and are unit-tested.
 
-| Test | Checks |
-| --- | --- |
-| initialises a fresh database and records history in journal order | `status` is read-only and shows all pending; `init` applies all; history rows equal the files' hashes and timestamps in order; the synthetic table has every column |
-| is safe to run again | A second run applies nothing; history unchanged |
-| applies only new migrations to a partly migrated database | Only the missing migration is applied |
-| rolls back the whole run when a statement fails, then recovers once fixed | `[42P01]` error naming the migration and statement 2 of 2; no history table and no schema left behind; fixed file then applies |
-| refuses to run when an applied migration was edited | `CHANGED AFTER APPLY`; history unchanged |
-| refuses a migration that arrives out of order | Refused, not skipped |
-| refuses to run when the database is ahead of the code | Refused |
-| init refuses a database that already has history | `not_fresh` |
-| lets only one of two concurrent runs apply the migrations | One run applies 3, the other 0; no duplicate rows |
-| gives up cleanly while another session holds the lock | `lock_timeout`, nothing created; works once the lock is released |
-| applies a custom migration that contains only drizzle-kit's comment | The empty `db:generate:custom` template applies and is recorded |
-| shares its history with Drizzle's own migrate(), in both directions | Drizzle applies nothing after our runner; our runner sees everything applied after Drizzle |
-| CLI: status exit codes, migrate, and no secrets in output | Exit 2, then 0, then 0; no URL or password printed |
-| reports a wrong password safely | Names `MIGRATION_DATABASE_URL`, no password |
+**How the suite protects other databases.** Once `MIGRATION_TEST_DATABASE_URL` is set, the suite
+**fails (never skips, never connects)** unless the host is local, the URL names an explicit port
+other than 5432, and `MIGRATION_TEST_DISPOSABLE=1` is set. After connecting, it refuses to create or
+drop anything unless the URL's database carries the comment `hfa-disposable-test-cluster`, which only
+the disposable-cluster setup writes. It creates and drops only its own `hfa_migtest_<12 hex>`
+databases and `hfa_migtest_app_<12 hex>` roles, and never modifies permissions on
+`pg_control_system()`. Without the URL, the suite is skipped (plain `pnpm test`).
 
-How the suite protects shared databases:
+**Setting up the disposable cluster** (never the existing PostgreSQL service):
 
-- It is **skipped** unless `MIGRATION_TEST_DATABASE_URL` is set. Plain `pnpm test` does not load
-  `.env`, so there it is always skipped.
-- If the URL's host is not `localhost`, `127.0.0.1` or `::1`, it **fails without connecting**.
-- Each test creates its own empty database, `hfa_migtest_` followed by 12 random hex characters.
-  One helper creates every test database and one helper drops them. It drops a database
-  (`DROP DATABASE … WITH (FORCE)`) **only if this test run created it** and its name matches
-  `hfa_migtest_` + 12 hex characters exactly; otherwise it refuses. The database named in the URL is
-  used only to create and drop those, and is never changed.
-- Migrations come from `backend/tests/fixtures/migrations/`, copied to a temporary folder first.
-  The real `backend/drizzle` folder is never used.
-
-**Setup**, done once by a developer. The test user needs `CREATEDB`:
-
-1. As the local `postgres` superuser, in `psql`:
+1. Create a new cluster in an empty temporary folder, with its own superuser and a password file you
+   create yourself:
+   `initdb -D <folder>\data -U hfa_disposable_admin --pwfile=<password file> --auth=scram-sha-256 --encoding=UTF8 --no-locale`
+2. Start it on a non-default port, localhost only, as a separate process:
+   `postgres -D <folder>\data -p 55432 -c listen_addresses=localhost`
+   (on Windows, run it from its own terminal, or detached and hidden. If the process that started it
+   exits, worker processes can fail with `0xC0000142`.)
+3. As `hfa_disposable_admin`:
    ```sql
-   CREATE ROLE hfa_migration_test LOGIN CREATEDB;
-   \password hfa_migration_test
+   CREATE ROLE hfa_migration_test LOGIN CREATEDB CREATEROLE PASSWORD '<random>';
    CREATE DATABASE hfa_migration_test OWNER hfa_migration_test;
+   COMMENT ON DATABASE hfa_migration_test IS 'hfa-disposable-test-cluster';
+   GRANT SET ON PARAMETER hfa.database_id TO hfa_migration_test;
    ```
-   `\password` asks for the password, so it is not saved in shell history.
-2. Add to `backend/.env` (no `sslmode`: a local server usually has no TLS):
-   ```
-   MIGRATION_TEST_DATABASE_URL=postgresql://hfa_migration_test:<password>@localhost:5432/hfa_migration_test
-   ```
-3. Never point `MIGRATION_TEST_DATABASE_URL` at Neon or any shared database. The tests will refuse
-   any host other than `localhost`, `127.0.0.1` or `::1`.
+4. Run from `backend/`, with these set in the environment (not committed):
+   `MIGRATION_TEST_DATABASE_URL=postgresql://hfa_migration_test:<password>@localhost:55432/hfa_migration_test`
+   and `MIGRATION_TEST_DISPOSABLE=1`, then `pnpm test:migrations`.
+5. Expect `Tests: 20 passed, 20 total`. Afterwards stop the server (`pg_ctl -D <folder>\data stop`)
+   and delete the folder.
 
-**Run**, from `backend/`:
+## Neon: unverified behaviour
 
-```
-pnpm test:migrations
-```
+None of the following has been verified; no Neon connection was authorised. Each is `[Verify]`:
 
-The summary must read `Tests: 14 passed, 14 total`. **If it says `14 skipped`, the tests did not run**:
-`MIGRATION_TEST_DATABASE_URL` is missing from `backend/.env`. A failure in every test with
-`password authentication failed` means the URL's user or password is wrong.
+1. Whether ordinary Neon roles may execute `pg_control_system()`.
+2. Whether the pooled and direct endpoints of one branch return the same `system_identifier`.
+3. Whether different branches of one project share or differ in `system_identifier`.
+4. Whether the database-level `hfa.database_id` setting is visible through Neon's pooler.
+5. Whether Neon exposes a readable branch or timeline identifier to ordinary roles.
+6. Whether Neon's owner role can run `CREATE ROLE`, `ALTER DATABASE ... SET hfa.database_id`, and
+   `GRANT SET ON PARAMETER` (PostgreSQL 15+ needs the last for the marker unless the owner is a
+   superuser).
 
-If you don't know the local `postgres` password, the safest ways to recover it are, in order: check
-whether pgAdmin has it saved and create the role there (no configuration change); otherwise, with
-administrator rights, add a temporary `host all postgres 127.0.0.1/32 trust` line at the top of
-`pg_hba.conf`, reload, set a password with `\password`, then restore the file and reload again.
+**Read-only checks for Mohan to authorise separately** (to be run on the development project with
+the existing development credential; `SELECT` only, no writes, no role changes):
+
+| # | Check | Settles |
+| --- | --- | --- |
+| R1 | `select system_identifier::text from pg_control_system()` on the direct endpoint | 1 |
+| R2 | The same on the pooled endpoint of the same branch; compare | 2 |
+| R3 | `select current_setting('hfa.database_id', true)` through the pooler (expected `NULL` today) | 4 (partly) |
+| R4 | `select name, setting from pg_settings where name like 'neon.%'` | 5 |
+| R5 | `select rolsuper, rolcreaterole, rolcreatedb from pg_roles where rolname = current_user` and `select has_parameter_privilege('hfa.database_id', 'SET')` | 6 (partly) |
+| R6 | R1 on a second branch, only if one already exists (creating a branch is not a read-only check) | 3 |
 
 ## Limitations and open items
 
 | Item | Status |
 | --- | --- |
-| Rollback | **Not supported** (forward-only, approved). Failed runs roll back automatically; applied changes are corrected by new migrations |
-| Real-database tests | Written (`pnpm test:migrations`, 14 tests) but **NOT RUN**: no local database credentials were available. Run them before relying on the runner against a real database |
-| `[55P03]` table-lock timeout message | Expected from PostgreSQL's `lock_timeout`; not yet observed in a real run |
-| Branch behind `origin/master` | `pnpm-lock.yaml` conflicts; integrate, then regenerate with `pnpm install` (see [Status and outstanding items](#status-and-outstanding-items)) |
-| Review | Mohan's review and approval required |
-| First real migration and first run against the shared Neon database | ST1-004, with approval. ST1-003 has not run any migration against Neon |
-| `migrations` and `app` roles | ST1-006 / ST1-007 (RLS-04) |
-| Statements that cannot run in a transaction (`CREATE INDEX CONCURRENTLY`) | Not supported; see [Failures and recovery](#failures-and-recovery) |
-| Descriptive migration names | Format checked by the runner; meaning checked in code review |
-| Pooled vs direct endpoint for the app | Still `[Verify]`, spike 3 ([database-connection.md](database-connection.md#limitations-and-open-items)). Migrations always use a direct endpoint |
+| Rollback | **Not supported** (forward-only, approved). Failed runs roll back automatically |
+| Database marker | Implemented and enforced in production; **proposal pending Mohan's decision**; provisioning in ST1-003A. Production migrations refuse until it is provisioned |
+| Duplicate markers | Cannot be detected automatically; uniqueness depends on the provisioning and recovery procedure |
+| Neon behaviour | Six `[Verify]` items above |
+| `migrations`, `app` and `worker` roles | Specified in ST1-003A (`docs/st1-003a-role-provisioning-spec.md`), pending approval |
+| `[55P03]` table-lock timeout message | Expected; not yet observed in a real run |
+| Statements that cannot run in a transaction | Not supported |
+| First real migration and first run against Neon | ST1-004, with approval. ST1-003 has run nothing against Neon |
 | Running migrations in CI and deployment | Later tasks |

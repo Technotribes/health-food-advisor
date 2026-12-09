@@ -10,12 +10,33 @@
  * - Unlike Drizzle's `migrate()`, it takes an advisory lock, verifies every
  *   recorded hash, refuses out-of-order or unknown history, reports which
  *   migration and statement failed, and never prints a URL or error detail.
+ * - Before any of that, it verifies the actual PostgreSQL identities of the
+ *   migration and application connections (identity.ts); production refuses
+ *   unless the target is verified and the roles are separate.
  */
 import { Client } from "pg";
-import type { MigrationConfig } from "../../config/migration";
-import { toDatabaseConnectionError } from "../client";
+import type { AppProbeConfig, MigrationConfig } from "../../config/migration";
+import {
+  CLOSE_TIMEOUT_MS,
+  connectionMessage,
+  describeSqlError,
+  endQuietly,
+  MigrationError,
+  withTimeout,
+  type MigrationClient,
+  type MigrationLogger,
+} from "./connection";
+import { verifyIdentity, type IdentityResult } from "./identity";
 import { MigrationJournalError, readLocalMigrations, type LocalMigration } from "./journal";
 import { planMigrations, type AppliedRow, type MigrationPlan } from "./plan";
+
+export {
+  describeSqlError,
+  MigrationError,
+  type MigrationClient,
+  type MigrationFailureReason,
+  type MigrationLogger,
+} from "./connection";
 
 export const MIGRATIONS_SCHEMA = "drizzle";
 export const MIGRATIONS_TABLE = "__drizzle_migrations";
@@ -47,48 +68,20 @@ export const MIGRATION_SQL = {
   setLockTimeout: `SET LOCAL lock_timeout = '${DDL_LOCK_TIMEOUT}'`,
 } as const;
 
-export type MigrationFailureReason =
-  | "journal"
-  | "connection"
-  | "lock_timeout"
-  | "history_conflict"
-  | "not_fresh"
-  | "migration_failed"
-  | "verification_failed";
-
-/** A migration run that did not complete. Messages never contain URLs, values or error details. */
-export class MigrationError extends Error {
-  constructor(
-    readonly reason: MigrationFailureReason,
-    message: string,
-    readonly problems: readonly string[] = [],
-  ) {
-    super(message);
-    this.name = "MigrationError";
-  }
-}
-
-export interface MigrationLogger {
-  info: (message: string) => void;
-  error: (message: string) => void;
-}
-
-/** The part of `pg.Client` the runner uses; injectable for tests. */
-export interface MigrationClient {
-  connect(): Promise<unknown>;
-  query(text: string, values?: unknown[]): Promise<{ rows: Record<string, unknown>[] }>;
-  end(): Promise<void>;
-  on(event: "error", listener: (error: Error) => void): unknown;
-}
-
 export interface MigrationOptions {
   config: MigrationConfig;
   migrationsFolder: string;
   logger?: MigrationLogger;
   /** Injected for tests; defaults to a new `pg.Client`. */
   createClient?: (config: MigrationConfig) => MigrationClient;
+  /** Injected for tests; the read-only application identity probe. */
+  createProbeClient?: (app: AppProbeConfig, config: MigrationConfig) => MigrationClient;
   /** Delay between lock attempts, in ms. */
   lockRetryMillis?: number;
+  /** Per-query limit for identity queries (tests shorten it; default 5 s). */
+  identityTimeoutMillis?: number;
+  /** Limit for closing connections and releasing the lock (tests shorten it; default 2 s). */
+  closeTimeoutMillis?: number;
 }
 
 export interface MigrationStatus {
@@ -97,6 +90,8 @@ export interface MigrationStatus {
   /** Whether the history table exists yet. */
   historyExists: boolean;
   plan: MigrationPlan;
+  /** Role and target identity verification (checked before anything else). */
+  identity: IdentityResult;
 }
 
 export interface MigrationResult {
@@ -111,29 +106,6 @@ const defaultClient = (config: MigrationConfig): MigrationClient =>
     connectionTimeoutMillis: config.connectionTimeoutMillis,
     application_name: config.applicationName,
   });
-
-const SQLSTATE = /^[0-9A-Z]{5}$/;
-
-/** The shared connection messages name DATABASE_URL; migrations use MIGRATION_DATABASE_URL. */
-const connectionMessage = (error: unknown, timeoutMillis?: number): string =>
-  toDatabaseConnectionError(error, timeoutMillis).message.replace(/\bDATABASE_URL\b/g, "MIGRATION_DATABASE_URL");
-
-/**
- * `[code] message` for a PostgreSQL error; never `detail`, `where`, `hint` or
- * parameters. Class 22 (data exception) messages quote the offending value,
- * e.g. `invalid input syntax for type integer: "…"`, which can be row data,
- * so for those only the code is shown.
- */
-export const describeSqlError = (error: unknown): string => {
-  const { code, message } = (error ?? {}) as { code?: unknown; message?: unknown };
-  if (typeof code === "string" && SQLSTATE.test(code) && typeof message === "string") {
-    if (code.startsWith("22")) {
-      return `[${code}] data exception (message withheld: it can contain row values)`;
-    }
-    return `[${code}] ${message}`;
-  }
-  return connectionMessage(error);
-};
 
 const loadLocal = (folder: string): LocalMigration[] => {
   try {
@@ -153,10 +125,48 @@ async function connect(options: MigrationOptions): Promise<MigrationClient> {
   try {
     await client.connect();
   } catch (error) {
-    await client.end().catch(() => undefined);
-    throw new MigrationError("connection", connectionMessage(error, options.config.connectionTimeoutMillis));
+    await endQuietly(client, options.logger, options.closeTimeoutMillis);
+    throw new MigrationError(
+      "connection",
+      connectionMessage(error, "MIGRATION_DATABASE_URL", options.config.connectionTimeoutMillis),
+    );
   }
   return client;
+}
+
+/**
+ * Verifies role and target identity. Production refusals throw (before any
+ * lock, history read or transaction); development warnings are logged.
+ */
+async function checkIdentity(client: MigrationClient, options: MigrationOptions): Promise<IdentityResult> {
+  for (const warning of options.config.warnings) options.logger?.info(`[migrations] warning: ${warning}`);
+  const identity = await verifyIdentity({
+    migrationClient: client,
+    config: options.config,
+    ...(options.createProbeClient ? { createProbeClient: options.createProbeClient } : {}),
+    ...(options.logger ? { logger: options.logger } : {}),
+    ...(options.identityTimeoutMillis !== undefined ? { queryTimeoutMillis: options.identityTimeoutMillis } : {}),
+    ...(options.closeTimeoutMillis !== undefined ? { closeTimeoutMillis: options.closeTimeoutMillis } : {}),
+  });
+  if (identity.refusal) {
+    throw new MigrationError(identity.refusal.reason, identity.refusal.message);
+  }
+  for (const warning of identity.warnings) options.logger?.info(`[migrations] ${warning}`);
+  return identity;
+}
+
+/** Releases the advisory lock without throwing or waiting forever. */
+async function unlockQuietly(client: MigrationClient, options: MigrationOptions): Promise<void> {
+  const logger = options.logger;
+  try {
+    await withTimeout(
+      client.query(MIGRATION_SQL.unlock, [MIGRATION_LOCK_KEY]),
+      options.closeTimeoutMillis ?? CLOSE_TIMEOUT_MS,
+    );
+  } catch {
+    // The lock is released anyway when the connection closes.
+    logger?.info("[migrations] warning: the migration lock was not released cleanly; it is freed when the connection closes");
+  }
 }
 
 async function readHistory(client: MigrationClient): Promise<{ exists: boolean; rows: AppliedRow[] }> {
@@ -174,13 +184,19 @@ async function readHistory(client: MigrationClient): Promise<{ exists: boolean; 
   };
 }
 
-async function readStatus(client: MigrationClient, options: MigrationOptions, local: LocalMigration[]) {
+async function readStatus(
+  client: MigrationClient,
+  options: MigrationOptions,
+  local: LocalMigration[],
+  identity: IdentityResult,
+) {
   try {
     const history = await readHistory(client);
     const status: MigrationStatus = {
       database: options.config.database,
       historyExists: history.exists,
       plan: planMigrations(local, history.rows),
+      identity,
     };
     return { status, recorded: history.rows.length };
   } catch (error) {
@@ -251,16 +267,18 @@ async function applyPending(client: MigrationClient, pending: LocalMigration[]):
 }
 
 /**
- * Read-only status: which migrations are applied, pending or in conflict.
- * Takes no lock and creates nothing.
+ * Read-only status: identity checks, then which migrations are applied,
+ * pending or in conflict. Takes no lock and creates nothing. In production an
+ * identity refusal throws before the history is read.
  */
 export async function getMigrationStatus(options: MigrationOptions): Promise<MigrationStatus> {
   const local = loadLocal(options.migrationsFolder);
   const client = await connect(options);
   try {
-    return (await readStatus(client, options, local)).status;
+    const identity = await checkIdentity(client, options);
+    return (await readStatus(client, options, local, identity)).status;
   } finally {
-    await client.end().catch(() => undefined);
+    await endQuietly(client, options.logger, options.closeTimeoutMillis);
   }
 }
 
@@ -278,10 +296,13 @@ export async function runMigrations(
   const client = await connect(options);
   let locked = false;
   try {
+    // Identity first: a refusal happens before any lock, history read or BEGIN.
+    const identity = await checkIdentity(client, options);
+
     await acquireLock(client, options);
     locked = true;
 
-    const { status, recorded } = await readStatus(client, options, local);
+    const { status, recorded } = await readStatus(client, options, local, identity);
     const { plan } = status;
     if (plan.problems.length > 0) {
       throw new MigrationError(
@@ -304,7 +325,7 @@ export async function runMigrations(
     logger?.info(`[migrations] applying ${plan.pending.length} migration(s) to database "${status.database}"`);
     await applyPending(client, plan.pending);
 
-    const after = await readStatus(client, options, local);
+    const after = await readStatus(client, options, local, identity);
     if (after.status.plan.problems.length > 0 || after.status.plan.pending.length > 0) {
       throw new MigrationError(
         "verification_failed",
@@ -315,9 +336,8 @@ export async function runMigrations(
     for (const tag of applied) logger?.info(`[migrations] applied ${tag}`);
     return { applied, status: after.status };
   } finally {
-    if (locked) {
-      await client.query(MIGRATION_SQL.unlock, [MIGRATION_LOCK_KEY]).catch(() => undefined);
-    }
-    await client.end().catch(() => undefined);
+    // Cleanup never throws, so the original error (if any) is what the caller gets.
+    if (locked) await unlockQuietly(client, options);
+    await endQuietly(client, logger, options.closeTimeoutMillis);
   }
 }

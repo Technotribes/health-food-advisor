@@ -3,6 +3,15 @@ import { EXIT, MIGRATIONS_FOLDER, runCli } from "../src/db/migrations/cli";
 import { readLocalMigrations } from "../src/db/migrations/journal";
 import { planMigrations } from "../src/db/migrations/plan";
 import { MigrationError, type MigrationStatus } from "../src/db/migrations/runner";
+import type { IdentityResult } from "../src/db/migrations/identity";
+
+const separateIdentity: IdentityResult = {
+  target: "same",
+  role: "separate",
+  targetReasons: [],
+  warnings: [],
+  refusal: undefined,
+};
 
 const SECRET = "synthetic-secret-cli";
 const env = {
@@ -13,6 +22,7 @@ const local = readLocalMigrations(VALID);
 
 const statusWith = (appliedCount: number, extra: { hash?: string } = {}): MigrationStatus => ({
   database: "hfa_test",
+  identity: separateIdentity,
   historyExists: appliedCount > 0,
   plan: planMigrations(
     local,
@@ -114,7 +124,7 @@ describe("migration CLI", () => {
 
   it("status: reports an empty migration folder", async () => {
     const { deps, status, logger } = setup();
-    status.mockResolvedValue({ database: "hfa_test", historyExists: false, plan: planMigrations([], []) });
+    status.mockResolvedValue({ database: "hfa_test", identity: separateIdentity, historyExists: false, plan: planMigrations([], []) });
     expect(await runCli(["status"], deps)).toBe(EXIT.ok);
     expect(logger.info).toHaveBeenCalledWith("[migrations] no migrations defined");
   });
