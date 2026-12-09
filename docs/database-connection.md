@@ -36,6 +36,7 @@ Code:
 | `DATABASE_POOL_MAX` | No | `10` | Whole number, 1–100 |
 | `DATABASE_CONNECT_TIMEOUT_MS` | No | `10000` | Whole number, 1000–60000 |
 | `DATABASE_IDLE_TIMEOUT_MS` | No | `10000` | Whole number, 1000–600000 |
+| `MIGRATION_DATABASE_URL` | **Must not be set in production** | — | Never read by the application. In production its presence makes the application refuse to start; outside production it may be present (a developer's `.env` holds both). See [database-migrations.md](database-migrations.md#database-roles-and-credentials) |
 
 `NODE_ENV=production` turns on the production rules. There is **no default connection URL** in any
 environment, so production can never fall back to a development database. The pool defaults are
@@ -44,6 +45,12 @@ after spike 3.
 
 `DATABASE_URL` contains the password. It belongs only in `backend/.env` (ignored by git) or the host's
 secret manager, never in source control, logs or tickets.
+
+**Migration credentials are separate (ST1-003).** The application uses only `DATABASE_URL`; it never
+falls back to, reads or receives `MIGRATION_DATABASE_URL`, which belongs to the separate migration
+release step. Once ST1-003A provisions the roles, `DATABASE_URL` must use the `app` role, which has no
+schema-changing privileges. The migration step verifies, from PostgreSQL itself, that its role differs
+from the application's (see [database-migrations.md](database-migrations.md#identity-verification)).
 
 ## Development setup
 
@@ -111,6 +118,7 @@ is not repeated, because it can contain those values.
 | `… must enable TLS in production …` | — | Add `sslmode=verify-full` |
 | `… must not point at a local database in production` | — | Production is using a development URL |
 | `… DATABASE_POOL_MAX must be a whole number between 1 and 100` (and similar) | — | Pool settings |
+| `… MIGRATION_DATABASE_URL must not be set in the application's environment in production` | — | Remove the migration credential from the application's environment; it belongs to the migration release step only |
 | `PostgreSQL rejected the credentials …` | `invalid_credentials` | User and password; rotated credentials |
 | `The database named in DATABASE_URL does not exist` | `database_not_found` | Database name in the URL |
 | `Could not reach the PostgreSQL server …` | `unreachable` | Host and port, DNS, whether the server or Neon project is running |
@@ -159,7 +167,7 @@ did not modify database data or schema.
 | Driver choice (`pg`) | Provisionally approved by Mohan Kumar for ST1-002; final approval remains subject to PR review. |
 | Pooled vs direct Neon endpoint for the API; the worker uses a direct connection (Spec v1.2: "Direct database connection (not pooled)") | `[Verify]`, spike 3 (V-05, V-07). Decide before ST1-007 / ST1-017 |
 | `SET LOCAL app.user_id` through the Neon pooler | `[Verify]`, spike 3. Implemented in ST1-007, not here |
-| Database roles (`app`, `worker`, `migrations`) | Defined in ST1-006 / ST1-007. Until then `DATABASE_URL` is a development credential; once roles exist it must be the least-privilege `app` role |
-| Migrations (`drizzle-kit`) and tables | ST1-003, ST1-004. Not installed or created here |
+| Database roles (`app`, `worker`, `migrations`) | Specified in ST1-003A (`docs/st1-003a-role-provisioning-spec.md`), pending Mohan's approval; provisioning before ST1-004. Until then `DATABASE_URL` is a development credential; once roles exist it must be the least-privilege `app` role. The boundary is already enforced in configuration and code (ST1-003) |
+| Migrations (`drizzle-kit`) and tables | Migration framework: ST1-003, see [database-migrations.md](database-migrations.md). Tables: ST1-004 |
 | Legacy Firebase initialisation in `src/index.ts` | Unchanged (AD-07). Removed in later tasks (`database-schema-mapping.md` Appendix A) |
 | `channel_binding=require` in Neon's default connection strings | The verified development URL includes it and the connection succeeds. Whether `pg` actually enforces channel binding has **not** been independently verified |
