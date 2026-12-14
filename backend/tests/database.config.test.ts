@@ -188,4 +188,45 @@ describe("loadDatabaseConfig", () => {
       expect(summary).toContain("TLS on");
     });
   });
+
+  // ST1-003: the API never receives, loads, validates or exposes migration credentials.
+  describe("separation from MIGRATION_DATABASE_URL", () => {
+    const MIGRATION_SECRET = "synthetic-migration-secret-999";
+    const MIGRATION_URL = `postgresql://synthetic_migrator:${MIGRATION_SECRET}@ep-direct.example.test:5432/hfa_prod?sslmode=verify-full`;
+    const REFUSAL =
+      "MIGRATION_DATABASE_URL must not be set in the application's environment (it belongs in .env.migrations, for migration commands only)";
+
+    it.each(["development", "test", "production", undefined])(
+      "refuses to start when MIGRATION_DATABASE_URL is present (NODE_ENV=%s)",
+      (nodeEnv) => {
+        const url = nodeEnv === "production" ? PROD_URL : DEV_URL;
+        const error = configError({ NODE_ENV: nodeEnv, DATABASE_URL: url, MIGRATION_DATABASE_URL: MIGRATION_URL });
+        expect(error.problems).toEqual([REFUSAL]);
+        expectNoSecrets(error.message);
+        expect(error.message).not.toContain(MIGRATION_SECRET);
+      },
+    );
+
+    it("refuses even an empty or blank MIGRATION_DATABASE_URL (presence alone is refused)", () => {
+      for (const value of ["", "   "]) {
+        expect(configError({ DATABASE_URL: DEV_URL, MIGRATION_DATABASE_URL: value }).problems).toEqual([REFUSAL]);
+      }
+    });
+
+    it("never validates the migration value (an invalid one gives the same single refusal)", () => {
+      const error = configError({ DATABASE_URL: DEV_URL, MIGRATION_DATABASE_URL: "not a url" });
+      expect(error.problems).toEqual([REFUSAL]);
+    });
+
+    it("never uses MIGRATION_DATABASE_URL in place of DATABASE_URL", () => {
+      const error = configError({ MIGRATION_DATABASE_URL: MIGRATION_URL });
+      expect(error.problems).toEqual(["DATABASE_URL is required", REFUSAL]);
+      expect(error.message).not.toContain(MIGRATION_SECRET);
+    });
+
+    it("starts with DATABASE_URL alone, in development and production", () => {
+      expect(loadDatabaseConfig({ DATABASE_URL: DEV_URL }).connectionString).toBe(DEV_URL);
+      expect(loadDatabaseConfig({ NODE_ENV: "production", DATABASE_URL: PROD_URL }).connectionString).toBe(PROD_URL);
+    });
+  });
 });
