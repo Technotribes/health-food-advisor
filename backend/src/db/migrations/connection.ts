@@ -18,7 +18,8 @@ export type MigrationFailureReason =
   | "role_conflict"
   | "role_unverified"
   | "identity_unverified"
-  | "target_mismatch";
+  | "target_mismatch"
+  | "migration_role_invalid";
 
 /** A migration run that did not complete. Messages never contain URLs, values or error details. */
 export class MigrationError extends Error {

@@ -25,7 +25,7 @@ ST1-004 adds the first real tables.
 - [Deployment](#deployment)
 - [Compatibility with Drizzle](#compatibility-with-drizzle)
 - [Testing](#testing)
-- [Neon: unverified behaviour](#neon-unverified-behaviour)
+- [Neon: verified and unverified behaviour](#neon-verified-and-unverified-behaviour)
 - [Limitations and open items](#limitations-and-open-items)
 
 ## Status and outstanding items
@@ -34,8 +34,8 @@ Verified on **2026-12-09**. No Neon or shared database was contacted.
 
 | Check | Result |
 | --- | --- |
-| Whole backend `pnpm test` (no database) | **210 passed, 0 failed, 22 skipped**. The skipped tests are the 20 real-database tests below (they need the disposable cluster) and the 2 opt-in ST1-002 Neon tests |
-| `pnpm test:migrations` against a **disposable local PostgreSQL 18.4 cluster** | **20 passed, 0 failed, 0 skipped** (the original 14 plus 6 identity tests) |
+| Whole backend `pnpm test` (no database) | **233 passed, 0 failed, 24 skipped**. The skipped tests are the 22 real-database tests below (they need the disposable cluster) and the 2 opt-in ST1-002 Neon tests |
+| `pnpm test:migrations` against a **disposable local PostgreSQL 18.4 cluster** | **22 passed, 0 failed, 0 skipped** |
 | `pnpm typecheck`, `pnpm build`, `pnpm db:check` | Pass |
 
 Outstanding before ST1-003 can be approved:
@@ -44,7 +44,7 @@ Outstanding before ST1-003 can be approved:
 | --- | --- | --- |
 | 1 | **Mohan's review and approval** of the ST1-003 corrections | Mohan Kumar |
 | 2 | Mohan's decision on the **database marker** (`hfa.database_id` / `EXPECTED_DATABASE_ID`). It is implemented and enforced in production as instructed, but the marker itself must be provisioned by ST1-003A, which is not yet approved. **Until a marker is provisioned, production migrations refuse** with `identity_unverified` | Mohan Kumar |
-| 3 | The `[Verify]` items in [Neon: unverified behaviour](#neon-unverified-behaviour) need a separately authorised, read-only check | Mohan Kumar to authorise |
+| 3 | The `[Verify]` items in [Neon: verified and unverified behaviour](#neon-verified-and-unverified-behaviour) need a separately authorised, read-only check | Mohan Kumar to authorise |
 | 4 | ST1-003A (role provisioning) specification approval, then provisioning, before ST1-004 | Mohan Kumar, then Esha |
 
 ## Approach
@@ -85,10 +85,19 @@ and history table, so Drizzle and drizzle-kit see the same history.
 
 ## Configuration
 
-Locally, settings go in `backend/.env` (git-ignored). Hosted environments use the platform's secret
-settings.
+**The API and the migration process are configured separately, in every environment, including
+development.**
 
-**Migration step** (`db:status`, `db:migrate`, `db:init`, `db:migrate:dist`):
+| Process | Local settings file (git-ignored) | Loaded by | Template |
+| --- | --- | --- | --- |
+| API server | `backend/.env` | `pnpm dev`, `pnpm start`, `pnpm test:integration` | `backend/.env.example` |
+| Migration process | `backend/.env.migrations` | `pnpm db:status`, `pnpm db:migrate`, `pnpm db:init`, `pnpm test:migrations` | `backend/.env.migrations.example` |
+
+No script loads both files (enforced by `tests/architecture.boundary.test.ts`). The compiled
+`pnpm db:migrate:dist` loads no file: in hosted environments the platform gives the release step and
+the API **separate** secret sets.
+
+**Migration process** (`backend/.env.migrations` locally):
 
 | Variable | Development | Production | Purpose and rules |
 | --- | --- | --- | --- |
@@ -97,17 +106,17 @@ settings.
 | `EXPECTED_DATABASE_ID` | Optional | **Required** | The database marker every connection must report (see [Identity verification](#identity-verification)). 8-128 characters of letters, digits, `.`, `_`, `:` or `-`; a UUID is recommended. Not secret |
 | `MIGRATION_LOCK_TIMEOUT_MS` | Optional | Optional | Default `60000`, range 1000-600000. How long to wait for another migration run |
 
-**Application** (the API server): reads **only** `DATABASE_URL`. In production it **refuses to start**
-if `MIGRATION_DATABASE_URL` is present in its environment (`MIGRATION_DATABASE_URL must not be set
-in the application's environment in production`). Outside production the variable may be present,
-because a developer's `.env` holds both; the application still never reads it.
+**API server** (`backend/.env` locally): uses **only** `DATABASE_URL`. In **every environment**,
+including development, it **refuses to start** if `MIGRATION_DATABASE_URL` is present in its
+environment. Only the variable's presence is checked: the API never reads, parses, validates or logs
+its value, and API code never imports the migration configuration (enforced by the boundary tests).
 
 **Why a direct endpoint:** the runner holds a session-level advisory lock for the whole run. A
 transaction-mode pooler can hand each statement to a different server connection, so the lock would
 not protect anything.
 
-Connection strings contain passwords. They belong only in `backend/.env` or a secret manager, never
-in source control, logs, tickets or command lines.
+Connection strings contain passwords. They belong only in the git-ignored settings files above or a
+secret manager, never in source control, logs, tickets or command lines.
 
 ## Database roles and credentials
 
@@ -117,20 +126,22 @@ and their database privileges are created by **ST1-003A**, which is not yet appr
 
 | Role (proposed name, ST1-003A) | Used by | Connection | Responsibilities | Must never |
 | --- | --- | --- | --- | --- |
-| migrations (`hfa_migrations`) | The migration step only | `MIGRATION_DATABASE_URL`, direct | Owns the schema objects and the migration history; runs schema changes (DDL) | Be used by the API or worker; be a superuser |
+| migrations (`hfa_migrations`, approved name) | The migration step only | `MIGRATION_DATABASE_URL`, direct | Owns the schema objects and the migration history; runs schema changes (DDL) | Be used by the API or worker; be a superuser |
 | app (`hfa_app`) | The API server | `DATABASE_URL`, pooled | Reads and writes application data | Hold **any schema-changing privilege** (CREATE, ALTER, DROP, TRUNCATE, REFERENCES, TRIGGER), own objects, access the migration history, or be able to switch to the migrations role |
 | worker (`hfa_worker`) | Background jobs (ST1-017) | its own URL (proposed `WORKER_DATABASE_URL`), direct | Only the data its approved jobs need | Hold schema-changing privileges or broad application-wide access |
 
 **Credentials that must never reach the application or worker processes:**
 `MIGRATION_DATABASE_URL`, any administrator or owner credential, and (from ST1-003A) the password
-of the migrations role. The production API enforces the first by refusing to start.
+of the migrations role. The API enforces the first by refusing to start in every environment.
 
 **What ST1-003 enforces today:**
 
 | Boundary | Enforced by |
 | --- | --- |
 | `MIGRATION_DATABASE_URL` mandatory, no fallback | `loadMigrationConfig`; tests in `migration.config.test.ts`, `migration.cli.test.ts` |
-| The application never uses migration credentials | `loadDatabaseConfig` reads only `DATABASE_URL`; production refuses if `MIGRATION_DATABASE_URL` is present; tests in `database.config.test.ts` |
+| The application never uses migration credentials | `loadDatabaseConfig` uses only `DATABASE_URL` and refuses, in every environment, if `MIGRATION_DATABASE_URL` is present; tests in `database.config.test.ts` |
+| Separate settings files and scripts for the API and the migration process | `tests/architecture.boundary.test.ts` ("process configuration separation") |
+| The migration login is exactly `hfa_migrations` (production) | [Identity verification](#identity-verification) |
 | Application code never imports migration code, and migration code never uses the application's loaders or pool | `tests/architecture.boundary.test.ts` |
 | The migration and application roles really differ (production) | [Identity verification](#identity-verification) |
 
@@ -142,7 +153,14 @@ own migration connection, and a short-lived, read-only probe opened with `DATABA
 runs **only in the migration process**; the application never runs it and never receives migration
 credentials. URL strings are never compared.
 
-Two **independent** checks are made.
+**0. Migration login role.** The migration connection's `session_user` **and** `current_user` must
+both be exactly `hfa_migrations`. Any other login is refused in production, including unrelated
+privileged roles (for example a superuser or the provider's owner role) and a role that merely
+differs from `hfa_app`. Requiring `current_user` as well means a `SET ROLE` on the migration
+connection, in either direction, is also refused. This check runs before the application probe is
+opened. Development continues with a warning.
+
+Then two **independent** checks are made.
 
 **1. Target identity: do both connections reach the same logical database/environment?**
 
@@ -164,6 +182,7 @@ both connections. The roles conflict if any login or effective role is shared be
 | --- | --- | --- |
 | Configuration: `MIGRATION_DATABASE_URL`, `DATABASE_URL` or `EXPECTED_DATABASE_ID` missing or invalid | Configuration error, before connecting | Only `MIGRATION_DATABASE_URL` is required; the rest produce warnings |
 | Migration connection fails, or its identity query fails or times out | `connection` (fatal) | `connection` (fatal) |
+| Migration connection's `session_user` or `current_user` is not exactly `hfa_migrations` | **`migration_role_invalid`**, before the probe opens | Warning, continue |
 | Application probe fails (cannot connect, query fails or times out) or `DATABASE_URL` absent | **`role_unverified`** | Warning, continue |
 | Different cluster identity, different database name, or a marker that does not equal `EXPECTED_DATABASE_ID` | **`target_mismatch`** | Warning, continue |
 | Marker missing or unreadable on either connection, or cluster identity unreadable | **`identity_unverified`** | Warning, continue |
@@ -290,13 +309,35 @@ step 7 changes the database.
 
 7. **Apply** all pending migrations in **one transaction** (`BEGIN`, `SET LOCAL lock_timeout = '10s'`,
    history schema and table if missing, each statement in order, a history row per migration,
-   `COMMIT`).
-8. **Verify** the history matches the files.
+   `COMMIT`). The `drizzle` schema is created **only if it does not exist**: PostgreSQL checks the
+   database-level `CREATE` privilege *before* `IF NOT EXISTS`, so `CREATE SCHEMA IF NOT EXISTS` fails
+   with `42501` for a migrations role that owns a schema pre-created by the administrator but has no
+   database `CREATE` (the ST1-003A model; verified on PostgreSQL 18 and covered by an integration test).
+8. **Verify** the history matches the files. This happens **after** `COMMIT` (see below).
 9. **Clean up on every path**: release the lock only if it was taken, then close the connection.
    Cleanup never throws and is time-limited, so it can neither hide the original error nor hang the
    release step.
 
 `status` runs steps 1, 2, 3, 5 and 6 only: no lock, nothing created.
+
+### Transactions, verification and timeouts
+
+- **Rollback on execution failure.** If any migration statement, or the history insert, fails
+  during step 7, the runner issues `ROLLBACK`: every migration in that run is undone and nothing is
+  recorded. This relies on PostgreSQL's transactional DDL; statements that cannot run inside a
+  transaction (such as `CREATE INDEX CONCURRENTLY`) are not supported.
+- **Post-commit verification cannot roll back.** Step 8 runs after `COMMIT`. If it finds the
+  history does not match the files (`Migrations were committed but the history does not match …`),
+  the migrations **are already committed and stay applied**; there is nothing to roll back
+  automatically. Run `pnpm db:status` and report it; any correction is a new forward migration.
+- **What is time-limited:** waiting for another run's advisory lock (`MIGRATION_LOCK_TIMEOUT_MS`,
+  default 60 s); waiting for a table lock inside the migration transaction
+  (`SET LOCAL lock_timeout = '10s'`, error `55P03`); each identity query (5 s); connecting
+  (`connectionTimeoutMillis`, 10 s); and closing connections or releasing the lock during cleanup (2 s).
+- **What is not time-limited:** there is **no general SQL statement timeout**. No
+  `statement_timeout` is set, so a migration statement that keeps running (for example a long data
+  backfill) is not cancelled by the runner. Watch long migrations and plan large data changes
+  separately.
 
 **Connection cleanup**, based on the installed `pg` 8.23.1 source: `end()` resolves and never rejects;
 after a failed connect it resolves at once (socket closed) or when the socket closes; with a query
@@ -307,8 +348,10 @@ on every path, including failed connects and timeouts.
 
 ## Failures and recovery
 
-**A failed run changes nothing.** All pending migrations share one transaction. Fix the cause and run
-again; there is nothing to clean up by hand. Never repair a failure by dropping tables, deleting data
+**A failed run changes nothing**, as long as it fails before `COMMIT`: all pending migrations share one
+transaction and are rolled back together. Fix the cause and run again; there is nothing to clean up by
+hand. (A failure in the post-commit verification is different: see
+[Transactions, verification and timeouts](#transactions-verification-and-timeouts).) Never repair a failure by dropping tables, deleting data
 or editing `drizzle.__drizzle_migrations`.
 
 | Message (after `[migrations] <command> failed:`) | Cause | What to do |
@@ -329,7 +372,8 @@ or editing `drizzle.__drizzle_migrations`.
 | `… [22xxx] data exception (message withheld: it can contain row values) …` | Existing data could not be converted | Find the rows yourself, fix data or migration |
 | `… [55P03] …` | A table was locked by live traffic for more than 10 seconds (expected; not yet observed in a real run) | Run again later |
 | `Could not record migration <name>: …` | Writing the history row failed | Check the role's permissions on schema `drizzle` |
-| `Migrations were committed but the history does not match …` | The history changed during the run | Run `pnpm db:status` and report it |
+| `Migrations were committed but the history does not match …` | The history changed during the run. **The migrations are already committed; nothing was rolled back** | Run `pnpm db:status` and report it; correct with a new forward migration if needed |
+| `The migration connection must log in as hfa_migrations with no SET ROLE …` (`migration_role_invalid`) | Production with any other login, or with `SET ROLE` on the migration connection | Use the dedicated `hfa_migrations` login (ST1-003A) |
 
 | History problem | How to recover |
 | --- | --- |
@@ -355,10 +399,11 @@ migrations, remove your own **unapplied** migration, merge, then run `pnpm db:ge
 
 - Run migrations as a **separate release step before** starting the new application version:
   `pnpm build`, then `pnpm db:migrate:dist`.
-- The release step's environment: `MIGRATION_DATABASE_URL` (migrations role, direct endpoint, TLS),
-  `DATABASE_URL` (for the read-only role probe) and `EXPECTED_DATABASE_ID`.
-- The application's environment: `DATABASE_URL` only. **Never** `MIGRATION_DATABASE_URL`: the
-  production application refuses to start if it is present.
+- The release step's environment: `MIGRATION_DATABASE_URL` (login role exactly `hfa_migrations`,
+  direct endpoint, TLS), `DATABASE_URL` (for the read-only role probe) and `EXPECTED_DATABASE_ID`.
+- The application's environment: `DATABASE_URL` only, as a **separate secret set** from the release
+  step's. **Never** `MIGRATION_DATABASE_URL`: the application refuses to start if it is present, in
+  any environment.
 - The bundle must include `backend/drizzle/` next to `dist/`.
 - Concurrent deploys are safe: the lock lets one run apply; the others wait, then find nothing to do.
 
@@ -379,25 +424,26 @@ review.
 | File | Tests | Covers |
 | --- | --- | --- |
 | `backend/tests/migration.config.test.ts` | 17 | Required `MIGRATION_DATABASE_URL` with no fallback; `DATABASE_URL` only as the probe target; production requirements (`DATABASE_URL`, `EXPECTED_DATABASE_ID`, TLS); development behaviour; no secrets in messages |
-| `backend/tests/database.config.test.ts` | 34 | Application settings, including: the application never uses `MIGRATION_DATABASE_URL`; production refuses when it is present; development allows it |
-| `backend/tests/migration.identity.test.ts` | 57 | Identity queries; permission-denied `pg_control_system()` and marker (unit-tested, never by changing a real server); target check; `session_user` / `current_user` and `SET ROLE` membership; every production refusal and development warning; probe and migration cleanup on every path; refusal before lock, history read or `BEGIN` |
-| `backend/tests/architecture.boundary.test.ts` | 14 | Import and usage boundaries on the real sources, plus proof that each rule catches a violation in a temporary source tree |
+| `backend/tests/database.config.test.ts` | 36 | Application settings, including: the application never uses `MIGRATION_DATABASE_URL` and refuses, in every environment, if it is present (presence only; the value is never validated) |
+| `backend/tests/migration.identity.test.ts` | 66 | Identity queries; permission-denied `pg_control_system()` and marker (unit-tested, never by changing a real server); target check; `session_user` / `current_user` and `SET ROLE` membership; every production refusal and development warning; probe and migration cleanup on every path; refusal before lock, history read or `BEGIN` | Exact `hfa_migrations` login: unrelated privileged logins and `SET ROLE` in either direction refused, before the probe opens |
+| `backend/tests/architecture.boundary.test.ts` | 25 | Import and usage boundaries on the real sources, plus proof that each rule catches a violation in a temporary source tree | Separate API and migration settings files and scripts |
 | `backend/tests/migration.journal.test.ts` | 6 | Folder checks; Drizzle's hashes |
 | `backend/tests/migration.plan.test.ts` | 9 | Every history state |
-| `backend/tests/migration.runner.test.ts` | 20 | One transaction under the lock, rollback, error naming, `init`, lock wait and timeout, connection errors, read-only status |
+| `backend/tests/migration.runner.test.ts` | 21 | One transaction under the lock, rollback, error naming, `init`, lock wait and timeout, connection errors, read-only status |
 | `backend/tests/migration.cli.test.ts` | 11 | Exit codes and output |
 | `backend/tests/migration.drizzle-compat.test.ts` | 5 | See [Compatibility with Drizzle](#compatibility-with-drizzle) |
 
 ### Tests against a real database
 
-`backend/tests/migrations.integration.test.ts`: **20 passed, 0 failed, 0 skipped** on 2026-12-09
+`backend/tests/migrations.integration.test.ts`: **22 passed, 0 failed, 0 skipped** on 2026-12-09
 against a disposable local PostgreSQL 18.4 cluster (localhost:55432). The original 14 tests cover
 fresh initialisation, repeat runs, partial migration, transactional rollback and recovery, edited,
 out-of-order and unknown history, `init`, **advisory-lock concurrency**, **lock timeout**, custom
 migrations, the hand-off with Drizzle's own `migrate()`, the command line and safe password errors.
-Six identity tests cover: same role on the same database; different roles on the same database;
-same cluster lineage but different databases; matching markers; marker mismatch; marker
-regeneration after a simulated copy. Production refusals cannot run against a local server
+Seven identity tests cover: same role on the same database; different roles on the same database;
+same cluster lineage but different databases; the migration login role read from PostgreSQL;
+matching markers; marker mismatch; marker regeneration after a simulated copy. One more test migrates
+as a login **without database `CREATE`** into schemas an administrator pre-created (the ST1-003A model). Production refusals cannot run against a local server
 (production rejects local hosts) and are unit-tested.
 
 **How the suite protects other databases.** Once `MIGRATION_TEST_DATABASE_URL` is set, the suite
@@ -424,36 +470,30 @@ databases and `hfa_migtest_app_<12 hex>` roles, and never modifies permissions o
    COMMENT ON DATABASE hfa_migration_test IS 'hfa-disposable-test-cluster';
    GRANT SET ON PARAMETER hfa.database_id TO hfa_migration_test;
    ```
-4. Run from `backend/`, with these set in the environment (not committed):
+4. Put these in `backend/.env.migrations` (git-ignored; `pnpm test:migrations` loads only that file), or set them in the environment:
    `MIGRATION_TEST_DATABASE_URL=postgresql://hfa_migration_test:<password>@localhost:55432/hfa_migration_test`
    and `MIGRATION_TEST_DISPOSABLE=1`, then `pnpm test:migrations`.
-5. Expect `Tests: 20 passed, 20 total`. Afterwards stop the server (`pg_ctl -D <folder>\data stop`)
+5. Expect `Tests: 22 passed, 22 total`. Afterwards stop the server (`pg_ctl -D <folder>\data stop`)
    and delete the folder.
 
-## Neon: unverified behaviour
+## Neon: verified and unverified behaviour
 
-None of the following has been verified; no Neon connection was authorised. Each is `[Verify]`:
+A read-only check was run on **2026-12-09** against the approved **development** database, on its
+pooled and direct endpoints, with every session set `READ ONLY` and only `SELECT` statements
+(details in [st1-003a-role-provisioning-spec.md](st1-003a-role-provisioning-spec.md), section 7).
 
-1. Whether ordinary Neon roles may execute `pg_control_system()`.
-2. Whether the pooled and direct endpoints of one branch return the same `system_identifier`.
-3. Whether different branches of one project share or differ in `system_identifier`.
-4. Whether the database-level `hfa.database_id` setting is visible through Neon's pooler.
-5. Whether Neon exposes a readable branch or timeline identifier to ordinary roles.
-6. Whether Neon's owner role can run `CREATE ROLE`, `ALTER DATABASE ... SET hfa.database_id`, and
-   `GRANT SET ON PARAMETER` (PostgreSQL 15+ needs the last for the marker unless the owner is a
-   superuser).
+| Item | Result |
+| --- | --- |
+| `pg_control_system()` readable | **Yes** for the project owner role (non-owner roles: unverified) |
+| Pooled and direct endpoints report the same `system_identifier` | **Yes** |
+| `hfa.database_id` marker | Absent; and the owner role **cannot** set it (`has_parameter_privilege(..., 'SET')` is false). The marker therefore stays **provisional** |
+| Neon identity settings (`neon.branch_id`, `neon.timeline_id`, ...) | **Exist** (names only; readability by non-owner roles unverified). A candidate replacement for the marker |
+| Owner role | Not a superuser, but has `CREATEROLE`, `CREATEDB`, `BYPASSRLS`, `REPLICATION`: never to be used by any process |
 
-**Read-only checks for Mohan to authorise separately** (to be run on the development project with
-the existing development credential; `SELECT` only, no writes, no role changes):
-
-| # | Check | Settles |
-| --- | --- | --- |
-| R1 | `select system_identifier::text from pg_control_system()` on the direct endpoint | 1 |
-| R2 | The same on the pooled endpoint of the same branch; compare | 2 |
-| R3 | `select current_setting('hfa.database_id', true)` through the pooler (expected `NULL` today) | 4 (partly) |
-| R4 | `select name, setting from pg_settings where name like 'neon.%'` | 5 |
-| R5 | `select rolsuper, rolcreaterole, rolcreatedb from pg_roles where rolname = current_user` and `select has_parameter_privilege('hfa.database_id', 'SET')` | 6 (partly) |
-| R6 | R1 on a second branch, only if one already exists (creating a branch is not a read-only check) | 3 |
+Still unverified: whether branches share `system_identifier`; whether non-owner roles can read
+`pg_control_system()` and `neon.branch_id`; how Neon provisions roles; whether any role can set the
+marker. Until the identity approach is verified and approved, production migrations refuse with
+`identity_unverified`, by design.
 
 ## Limitations and open items
 

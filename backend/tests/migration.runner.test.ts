@@ -92,6 +92,18 @@ describe("runMigrations", () => {
     expect(client.history).toHaveLength(3);
   });
 
+  it("does not send CREATE SCHEMA when the migration schema already exists (pre-created by an administrator)", async () => {
+    const { client, options } = setup();
+    client.schemaExists = true;
+
+    const result = await runMigrations(options);
+
+    expect(result.applied).toHaveLength(3);
+    expect(texts(client)).toContain(MIGRATION_SQL.schemaExists);
+    expect(texts(client)).not.toContain(MIGRATION_SQL.createSchema);
+    expect(texts(client)).toContain(MIGRATION_SQL.createTable);
+  });
+
   it("does nothing when already up to date, and opens no transaction", async () => {
     const { client, options, logger } = setup();
     applyFirst(client, 3);

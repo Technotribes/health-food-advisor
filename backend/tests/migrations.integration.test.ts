@@ -563,6 +563,54 @@ describeLocal("migration integration (local throwaway PostgreSQL)", () => {
     }
   }, TIMEOUT_MS);
 
+  it("migrates as a login without database CREATE when an administrator pre-created the schemas (ST1-003A model)", async () => {
+    const role = await createTestRole(database);
+    const owner = await testClient(); // the test login owns this test database
+    try {
+      // Simulate the administrator: no database-level CREATE for anyone but the owner,
+      // and the migration schemas pre-created for (owned by) the migration login.
+      await owner.query(`REVOKE CREATE, TEMPORARY ON DATABASE "${database}" FROM PUBLIC`);
+      await owner.query(`GRANT "${role.name}" TO CURRENT_USER`);
+      await owner.query(`CREATE SCHEMA "drizzle" AUTHORIZATION "${role.name}"`);
+      await owner.query(`CREATE SCHEMA "migtest_owned" AUTHORIZATION "${role.name}"`);
+
+      const custom = fs.mkdtempSync(path.join(os.tmpdir(), "hfa-migtest-owned-"));
+      tempFolders.push(custom);
+      fs.mkdirSync(path.join(custom, "meta"));
+      const tag = "20261201000000_create_owned_table";
+      fs.writeFileSync(path.join(custom, `${tag}.sql`), 'CREATE TABLE "migtest_owned"."widget" ("id" integer PRIMARY KEY NOT NULL);\n');
+      writeEntries(custom, [{ idx: 0, version: "7", when: 1796083200000, tag, breakpoints: true }]);
+
+      const roleConfig = loadMigrationConfig({ MIGRATION_DATABASE_URL: role.url, NODE_ENV: "test" });
+      const asRole = await connectTo(roleConfig.connectionString);
+      extraClients.push(asRole);
+      const { rows: privilege } = await asRole.query("select has_database_privilege(current_database(), 'CREATE') as c");
+      expect(privilege[0]?.c).toBe(false);
+
+      const result = await runMigrations({ ...options(custom), config: roleConfig });
+
+      expect(result.applied).toEqual([tag]);
+      const { rows: owners } = await owner.query(
+        `select pg_get_userbyid(relowner) as owner from pg_class where oid in ('"drizzle"."__drizzle_migrations"'::regclass, '"migtest_owned"."widget"'::regclass)`,
+      );
+      expect(owners.map((r: { owner: string }) => r.owner)).toEqual([role.name, role.name]);
+    } finally {
+      await owner.query(`DROP OWNED BY "${role.name}"`).catch(() => undefined);
+      for (const client of extraClients.splice(0)) await client.end().catch(() => undefined);
+      await dropTestRole(role.name);
+    }
+  }, TIMEOUT_MS);
+
+  it("identity: the migration login role is read from PostgreSQL (non-hfa_migrations login warns in development)", async () => {
+    const valid = folder("valid");
+    const { lines, logger } = capture();
+    const status = await getMigrationStatus({ ...options(valid), logger });
+
+    // The disposable cluster's real session_user is hfa_migration_test, not hfa_migrations.
+    expect(status.identity.migrationRole).toBe("unexpected");
+    expect(lines).toContain(`[migrations] ${WARNINGS.migrationRole}`);
+  }, TIMEOUT_MS);
+
   it("identity: matching markers verify the same logical database/environment", async () => {
     const valid = folder("valid");
     const id = newId();
@@ -576,10 +624,18 @@ describeLocal("migration integration (local throwaway PostgreSQL)", () => {
         logger,
       });
 
+      // The disposable cluster's login is hfa_migration_test, not hfa_migrations, so the
+      // (development-only) migration-role warning is the single expected warning.
       expect(status.identity).toEqual(
-        expect.objectContaining({ target: "same", role: "separate", targetReasons: [], warnings: [] }),
+        expect.objectContaining({
+          target: "same",
+          role: "separate",
+          targetReasons: [],
+          warnings: [WARNINGS.migrationRole],
+          migrationRole: "unexpected",
+        }),
       );
-      expect(lines.filter((l) => l.includes("warning"))).toEqual([]);
+      expect(lines.filter((l) => l.includes("warning"))).toEqual([`[migrations] ${WARNINGS.migrationRole}`]);
     } finally {
       await dropTestRole(role.name);
     }

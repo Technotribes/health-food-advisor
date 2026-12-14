@@ -62,6 +62,7 @@ export const MIGRATION_SQL = {
 		`,
   insertApplied: `insert into "${MIGRATIONS_SCHEMA}"."${MIGRATIONS_TABLE}" ("hash", "created_at") values($1, $2)`,
   historyExists: `select to_regclass('"${MIGRATIONS_SCHEMA}"."${MIGRATIONS_TABLE}"') is not null as "exists"`,
+  schemaExists: `select to_regnamespace('"${MIGRATIONS_SCHEMA}"') is not null as "exists"`,
   readHistory: `select id, hash, created_at from "${MIGRATIONS_SCHEMA}"."${MIGRATIONS_TABLE}" order by id`,
   tryLock: "select pg_try_advisory_lock($1) as locked",
   unlock: "select pg_advisory_unlock($1)",
@@ -241,7 +242,14 @@ async function applyPending(client: MigrationClient, pending: LocalMigration[]):
   await client.query("BEGIN");
   try {
     await client.query(MIGRATION_SQL.setLockTimeout);
-    await client.query(MIGRATION_SQL.createSchema);
+    // PostgreSQL checks the database-level CREATE privilege before IF NOT EXISTS,
+    // so CREATE SCHEMA IF NOT EXISTS fails with 42501 for a role that owns the
+    // pre-created schema but has no database CREATE (the ST1-003A model; verified
+    // on PostgreSQL 18). Only create the schema when it is actually missing.
+    const { rows: schemaRows } = await client.query(MIGRATION_SQL.schemaExists);
+    if (schemaRows[0]?.exists !== true) {
+      await client.query(MIGRATION_SQL.createSchema);
+    }
     await client.query(MIGRATION_SQL.createTable);
     for (const migration of pending) {
       const total = migration.statements.length;

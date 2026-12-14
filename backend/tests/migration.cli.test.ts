@@ -11,6 +11,7 @@ const separateIdentity: IdentityResult = {
   targetReasons: [],
   warnings: [],
   refusal: undefined,
+  migrationRole: "verified",
 };
 
 const SECRET = "synthetic-secret-cli";

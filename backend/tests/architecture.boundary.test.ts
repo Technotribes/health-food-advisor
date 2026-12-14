@@ -116,3 +116,55 @@ describe("boundary checker catches violations", () => {
     expect(checkBoundaries(tree(extra))).toContain(expected);
   });
 });
+
+/** ST1-003: API and migration processes are configured separately, in every environment. */
+describe("process configuration separation", () => {
+  const backend = path.join(__dirname, "..");
+  const scripts = (JSON.parse(fs.readFileSync(path.join(backend, "package.json"), "utf8")) as { scripts: Record<string, string> })
+    .scripts;
+  const envFiles = (command: string) => [...command.matchAll(/--env-file(?:-if-exists)?=(\S+)/g)].map((m) => m[1]);
+
+  const API_SCRIPTS = ["dev", "start", "test:integration"];
+  const MIGRATION_SCRIPTS = ["db:status", "db:migrate", "db:init", "test:migrations"];
+
+  it.each(API_SCRIPTS)("API script %s loads only .env and never runs migration code", (name) => {
+    expect(envFiles(scripts[name]!)).toEqual([".env"]);
+    expect(scripts[name]).not.toMatch(/db\/migrations|\.env\.migrations/);
+  });
+
+  it.each(MIGRATION_SCRIPTS)("migration script %s loads only .env.migrations", (name) => {
+    expect(envFiles(scripts[name]!)).toEqual([".env.migrations"]);
+  });
+
+  it("the compiled migration command loads no env file (the platform provides it)", () => {
+    expect(envFiles(scripts["db:migrate:dist"]!)).toEqual([]);
+  });
+
+  it("no script loads both env files", () => {
+    for (const [name, command] of Object.entries(scripts)) {
+      const files = envFiles(command);
+      expect({ name, both: files.includes(".env") && files.includes(".env.migrations") }).toEqual({ name, both: false });
+    }
+  });
+
+  it("the API example file holds no migration settings; the migration example does", () => {
+    const api = fs.readFileSync(path.join(backend, ".env.example"), "utf8");
+    const migrations = fs.readFileSync(path.join(backend, ".env.migrations.example"), "utf8");
+    expect(api).not.toMatch(/^\s*#?\s*(MIGRATION_[A-Z_]+|EXPECTED_DATABASE_ID)=/m);
+    expect(migrations).toMatch(/^MIGRATION_DATABASE_URL=/m);
+  });
+
+  it("application source never loads the migration env file", () => {
+    const appFiles = (dir: string): string[] =>
+      fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+        const full = path.join(dir, e.name);
+        if (e.isDirectory()) return full.includes(`${path.sep}migrations`) ? [] : appFiles(full);
+        return e.name.endsWith(".ts") && !full.endsWith(`config${path.sep}migration.ts`) ? [full] : [];
+      });
+    for (const file of appFiles(path.join(backend, "src"))) {
+      // Mentioning the file in a message is fine; loading it is not.
+      const loads = /(dotenv|loadEnvFile|env-file|readFile\w*)[^\n]*\.env\.migrations/.test(fs.readFileSync(file, "utf8"));
+      expect({ file: path.relative(backend, file), loads }).toEqual({ file: path.relative(backend, file), loads: false });
+    }
+  });
+});

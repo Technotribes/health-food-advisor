@@ -64,6 +64,9 @@ const ROLE_LABEL = {
 function report(status: MigrationStatus, logger: MigrationLogger): void {
   const { plan, identity } = status;
   logger.info(`[migrations] database "${status.database}"`);
+  logger.info(
+    `[migrations] migration role: ${identity.migrationRole === "verified" ? "hfa_migrations verified" : "NOT hfa_migrations"}`,
+  );
   logger.info(`[migrations] target: ${TARGET_LABEL[identity.target]}`);
   logger.info(`[migrations] roles: ${ROLE_LABEL[identity.role]}`);
   if (plan.migrations.length === 0 && plan.unknownApplied.length === 0) {

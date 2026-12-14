@@ -36,7 +36,7 @@ Code:
 | `DATABASE_POOL_MAX` | No | `10` | Whole number, 1–100 |
 | `DATABASE_CONNECT_TIMEOUT_MS` | No | `10000` | Whole number, 1000–60000 |
 | `DATABASE_IDLE_TIMEOUT_MS` | No | `10000` | Whole number, 1000–600000 |
-| `MIGRATION_DATABASE_URL` | **Must not be set in production** | — | Never read by the application. In production its presence makes the application refuse to start; outside production it may be present (a developer's `.env` holds both). See [database-migrations.md](database-migrations.md#database-roles-and-credentials) |
+| `MIGRATION_DATABASE_URL` | **Must never be set for the API** (any environment) | — | Never read by the application. If it is present at all, in any environment, the application refuses to start. Only its presence is checked; its value is never read or validated. It belongs in `backend/.env.migrations` (migration commands only). See [database-migrations.md](database-migrations.md#database-roles-and-credentials) |
 
 `NODE_ENV=production` turns on the production rules. There is **no default connection URL** in any
 environment, so production can never fall back to a development database. The pool defaults are
@@ -48,16 +48,32 @@ secret manager, never in source control, logs or tickets.
 
 **Migration credentials are separate (ST1-003).** The application uses only `DATABASE_URL`; it never
 falls back to, reads or receives `MIGRATION_DATABASE_URL`, which belongs to the separate migration
-release step. Once ST1-003A provisions the roles, `DATABASE_URL` must use the `app` role, which has no
-schema-changing privileges. The migration step verifies, from PostgreSQL itself, that its role differs
-from the application's (see [database-migrations.md](database-migrations.md#identity-verification)).
+process and its own settings file (`backend/.env.migrations`). Once ST1-003A provisions the roles,
+`DATABASE_URL` must use the `hfa_app` role, which has no schema-changing privileges. In production the
+migration process verifies, from PostgreSQL itself, that its login is exactly `hfa_migrations` and
+that it is separate from the application's role (see
+[database-migrations.md](database-migrations.md#identity-verification)).
 
 ## Development setup
 
+The API and the migration process are **configured and run separately, including in development**.
+Each has its own git-ignored settings file, and no script loads both.
+
+**API process** (`backend/.env`):
+
 1. Get the connection string for the **approved Neon development database** through a secure channel. Never use production.
 2. Copy `backend/.env.example` to `backend/.env` and set `DATABASE_URL`. Use `sslmode=verify-full`.
-3. Start the API with `pnpm dev` (from `backend/`). The log shows
+   **Do not put `MIGRATION_DATABASE_URL` in this file:** the API refuses to start if it is present.
+3. Start the API with `pnpm dev` or `pnpm start` (from `backend/`). Both load only `backend/.env`. The log shows
    `[database] connected (database "…", TLS on, pool max 10, …)`. It never prints the host, user or password.
+
+**Migration process** (`backend/.env.migrations`):
+
+1. Copy `backend/.env.migrations.example` to `backend/.env.migrations`.
+2. Set `MIGRATION_DATABASE_URL` (direct endpoint, migrations role) and, to let the role check run,
+   the application's `DATABASE_URL` (read only by the migration process's identity probe).
+3. Run `pnpm db:status` or `pnpm db:migrate` (from `backend/`). These load only `backend/.env.migrations`.
+   See [database-migrations.md](database-migrations.md#configuration).
 
 If `DATABASE_URL` is missing or wrong, the server exits with code 1 and a one-line reason (see below).
 
@@ -118,7 +134,7 @@ is not repeated, because it can contain those values.
 | `… must enable TLS in production …` | — | Add `sslmode=verify-full` |
 | `… must not point at a local database in production` | — | Production is using a development URL |
 | `… DATABASE_POOL_MAX must be a whole number between 1 and 100` (and similar) | — | Pool settings |
-| `… MIGRATION_DATABASE_URL must not be set in the application's environment in production` | — | Remove the migration credential from the application's environment; it belongs to the migration release step only |
+| `… MIGRATION_DATABASE_URL must not be set in the application's environment (it belongs in .env.migrations, for migration commands only)` | — | Remove it from `backend/.env` (or the API's secret set); put it in `backend/.env.migrations` |
 | `PostgreSQL rejected the credentials …` | `invalid_credentials` | User and password; rotated credentials |
 | `The database named in DATABASE_URL does not exist` | `database_not_found` | Database name in the URL |
 | `Could not reach the PostgreSQL server …` | `unreachable` | Host and port, DNS, whether the server or Neon project is running |

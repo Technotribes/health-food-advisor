@@ -138,21 +138,22 @@ export function parseConnectionUrl(
  * any environment, and only `DATABASE_URL` is ever used as the connection.
  *
  * In production (`NODE_ENV=production`) the URL must also request TLS and must
- * not point at a local database, so development settings cannot slip through,
- * and `MIGRATION_DATABASE_URL` must not be present at all.
+ * not point at a local database, so development settings cannot slip through.
+ *
+ * In every environment, `MIGRATION_DATABASE_URL` must not be present at all:
+ * migration credentials belong only to the migration process (ST1-003).
  */
 export function loadDatabaseConfig(source: Env = process.env): DatabaseConfig {
   const problems: string[] = [];
   const parsed = parseConnectionUrl(source, "DATABASE_URL", problems);
 
-  // Migration credentials belong to the migration step only (ST1-003). The
-  // application never reads MIGRATION_DATABASE_URL; in production it refuses
-  // to start if the variable is even present in its environment.
-  // Outside production a developer's .env legitimately holds both.
-  const isProduction = (source.NODE_ENV ?? "development") === "production";
-  if (isProduction && source.MIGRATION_DATABASE_URL?.trim()) {
+  // Migration credentials belong to the migration process only (ST1-003). The
+  // application refuses to start, in every environment, if the variable is
+  // even present. Only its presence is checked: the value is never read,
+  // parsed or validated here. Migration settings live in .env.migrations.
+  if (Object.prototype.hasOwnProperty.call(source, "MIGRATION_DATABASE_URL")) {
     problems.push(
-      "MIGRATION_DATABASE_URL must not be set in the application's environment in production",
+      "MIGRATION_DATABASE_URL must not be set in the application's environment (it belongs in .env.migrations, for migration commands only)",
     );
   }
 

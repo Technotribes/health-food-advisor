@@ -16,13 +16,13 @@
     "test": "jest",
     "test:coverage": "jest --coverage",
     "test:integration": "node --env-file-if-exists=.env node_modules/jest/bin/jest.js tests/database.integration.test.ts",
-    "test:migrations": "node --env-file-if-exists=.env node_modules/jest/bin/jest.js tests/migrations.integration.test.ts",
+    "test:migrations": "node --env-file-if-exists=.env.migrations node_modules/jest/bin/jest.js tests/migrations.integration.test.ts",
     "db:generate": "drizzle-kit generate --name",
     "db:generate:custom": "drizzle-kit generate --custom --name",
     "db:check": "drizzle-kit check",
-    "db:status": "tsx --env-file-if-exists=.env src/db/migrations/cli.ts status",
-    "db:migrate": "tsx --env-file-if-exists=.env src/db/migrations/cli.ts migrate",
-    "db:init": "tsx --env-file-if-exists=.env src/db/migrations/cli.ts init",
+    "db:status": "tsx --env-file-if-exists=.env.migrations src/db/migrations/cli.ts status",
+    "db:migrate": "tsx --env-file-if-exists=.env.migrations src/db/migrations/cli.ts migrate",
+    "db:init": "tsx --env-file-if-exists=.env.migrations src/db/migrations/cli.ts init",
     "db:migrate:dist": "node dist/db/migrations/cli.js migrate"
   },
   "dependencies": {

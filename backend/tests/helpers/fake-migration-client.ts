@@ -34,6 +34,7 @@ export const never = <T>(): Promise<T> => new Promise<T>(() => undefined);
 export class FakeMigrationClient implements MigrationClient {
   readonly queries: RecordedQuery[] = [];
   tableExists = false;
+  schemaExists = false;
   history: HistoryRow[] = [];
   /** Results for successive pg_try_advisory_lock calls; `true` once exhausted. */
   lockResults: boolean[] = [];
@@ -45,23 +46,25 @@ export class FakeMigrationClient implements MigrationClient {
   connectHangs = false;
   endBehaviour: "ok" | "hang" | "reject" = "ok";
   endCalls = 0;
+  connectCalls = 0;
   ended = false;
   identity: FakeIdentity = {
-    loginRole: "migrator",
-    effectiveRole: "migrator",
+    loginRole: "hfa_migrations",
+    effectiveRole: "hfa_migrations",
     database: "hfa_test",
     cluster: "7400000000000000001",
     marker: null,
     canSwitch: false,
   };
 
-  private snapshot: { tableExists: boolean; history: HistoryRow[] } | null = null;
+  private snapshot: { tableExists: boolean; schemaExists: boolean; history: HistoryRow[] } | null = null;
 
   constructor(identity: Partial<FakeIdentity> = {}) {
     this.identity = { ...this.identity, ...identity };
   }
 
   async connect(): Promise<void> {
+    this.connectCalls++;
     if (this.connectHangs) return never();
     if (this.connectError) throw this.connectError;
   }
@@ -84,6 +87,7 @@ export class FakeMigrationClient implements MigrationClient {
       MIGRATION_SQL.tryLock,
       MIGRATION_SQL.unlock,
       MIGRATION_SQL.historyExists,
+      MIGRATION_SQL.schemaExists,
       MIGRATION_SQL.readHistory,
       MIGRATION_SQL.setLockTimeout,
       "BEGIN",
@@ -125,6 +129,11 @@ export class FakeMigrationClient implements MigrationClient {
         return { rows: [{ locked: this.lockResults.shift() ?? true }] };
       case MIGRATION_SQL.historyExists:
         return { rows: [{ exists: this.tableExists }] };
+      case MIGRATION_SQL.schemaExists:
+        return { rows: [{ exists: this.schemaExists }] };
+      case MIGRATION_SQL.createSchema:
+        this.schemaExists = true;
+        return { rows: [] };
       case MIGRATION_SQL.readHistory:
         return {
           rows: this.history.map((row) => ({ id: row.id, hash: row.hash, created_at: String(row.createdAt) })),
@@ -140,13 +149,13 @@ export class FakeMigrationClient implements MigrationClient {
         });
         return { rows: [] };
       case "BEGIN":
-        this.snapshot = { tableExists: this.tableExists, history: [...this.history] };
+        this.snapshot = { tableExists: this.tableExists, schemaExists: this.schemaExists, history: [...this.history] };
         return { rows: [] };
       case "COMMIT":
         this.snapshot = null;
         return { rows: [] };
       case "ROLLBACK":
-        if (this.snapshot) ({ tableExists: this.tableExists, history: this.history } = this.snapshot);
+        if (this.snapshot) ({ tableExists: this.tableExists, schemaExists: this.schemaExists, history: this.history } = this.snapshot);
         this.snapshot = null;
         return { rows: [] };
       default:

@@ -40,6 +40,13 @@ import {
   type MigrationLogger,
 } from "./connection";
 
+/**
+ * The dedicated migrations login role (ST1-003A, approved name). In production
+ * the migration connection's session_user AND current_user must both be
+ * exactly this role: any other login, including a privileged one, is refused.
+ */
+export const MIGRATIONS_ROLE = "hfa_migrations";
+
 /** The database setting holding the marker (set by an administrator; see ST1-003A). */
 export const DATABASE_MARKER_SETTING = "hfa.database_id";
 
@@ -86,7 +93,7 @@ export type RoleOutcome = "separate" | "identical" | "unverified" | "not_compare
 export interface IdentityRefusal {
   reason: Extract<
     MigrationFailureReason,
-    "role_conflict" | "role_unverified" | "identity_unverified" | "target_mismatch"
+    "role_conflict" | "role_unverified" | "identity_unverified" | "target_mismatch" | "migration_role_invalid"
   >;
   message: string;
 }
@@ -100,6 +107,8 @@ export interface IdentityResult {
   warnings: string[];
   /** Set when production must stop. */
   refusal: IdentityRefusal | undefined;
+  /** Whether the migration connection is exactly MIGRATIONS_ROLE (session_user and current_user). */
+  migrationRole: "verified" | "unexpected";
 }
 
 const unchanged = "Nothing was changed";
@@ -114,6 +123,8 @@ export const WARNINGS = {
   lineageOnly:
     "warning: same cluster lineage and database name, but the live server is not proven (no matching database marker)",
   appUnverified: "warning: the application role was not verified",
+  migrationRole:
+    "warning: the migration connection is not the dedicated hfa_migrations login role (session_user and current_user); allowed outside production only",
 } as const;
 
 /** Reads one connection's identity. Server errors on optional parts become "unknown". */
@@ -295,6 +306,7 @@ export function decideIdentity(input: {
     targetReasons,
     warnings: isProduction || !warning ? [] : [warning],
     refusal: isProduction ? refusal : undefined,
+    migrationRole: "verified",
   });
 
   if (probe.state === "unverified") {
@@ -335,6 +347,7 @@ export function decideIdentity(input: {
             message: `The migration and application connections use the same PostgreSQL role, or the application role can switch to the migration role; production requires a dedicated migrations role. ${unchanged}`,
           }
         : undefined,
+      migrationRole: "verified",
     };
   }
   if (role === "unverified") {
@@ -350,9 +363,17 @@ export function decideIdentity(input: {
             message: `Could not verify that the application role cannot switch to the migration role; production requires it. ${unchanged}`,
           }
         : undefined,
+      migrationRole: "verified",
     };
   }
-  return { target: target.outcome, role, targetReasons: target.reasons, warnings: isProduction ? [] : warnings, refusal: undefined };
+  return {
+    target: target.outcome,
+    role,
+    targetReasons: target.reasons,
+    warnings: isProduction ? [] : warnings,
+    refusal: undefined,
+    migrationRole: "verified",
+  };
 }
 
 export interface VerifyIdentityOptions {
@@ -371,6 +392,10 @@ export interface VerifyIdentityOptions {
  * migration connection itself fails (required query error, timeout, broken
  * connection); every other outcome is returned for the caller to act on.
  */
+/** True when the migration connection is exactly the dedicated migrations role. */
+export const isMigrationsRole = (identity: ConnectionIdentity): boolean =>
+  identity.loginRole === MIGRATIONS_ROLE && identity.effectiveRole === MIGRATIONS_ROLE;
+
 export async function verifyIdentity(options: VerifyIdentityOptions): Promise<IdentityResult> {
   const { migrationClient, config } = options;
   const fatal = (error: unknown): never => {
@@ -389,6 +414,45 @@ export async function verifyIdentity(options: VerifyIdentityOptions): Promise<Id
   } catch (error) {
     return fatal(error);
   }
+
+  // The migration login must be exactly hfa_migrations. In production anything
+  // else (including an unrelated privileged role, or SET ROLE to another role)
+  // is refused here, before the application probe is even opened.
+  const migrationRole = isMigrationsRole(migration) ? "verified" : "unexpected";
+  if (migrationRole === "unexpected" && config.isProduction) {
+    return {
+      target: "unknown",
+      role: "not_compared",
+      targetReasons: [],
+      warnings: [],
+      refusal: {
+        reason: "migration_role_invalid",
+        message: `The migration connection must log in as ${MIGRATIONS_ROLE} with no SET ROLE (session_user and current_user both ${MIGRATIONS_ROLE}); it does not. ${unchanged}`,
+      },
+      migrationRole,
+    };
+  }
+  const result = await verifySeparation(options, migration, queryMillis);
+  return migrationRole === "verified"
+    ? result
+    : { ...result, migrationRole, warnings: [WARNINGS.migrationRole, ...result.warnings] };
+}
+
+/** Target and role-separation checks, after the migration role check. */
+async function verifySeparation(
+  options: VerifyIdentityOptions,
+  migration: ConnectionIdentity,
+  queryMillis: number,
+): Promise<IdentityResult> {
+  const { migrationClient, config } = options;
+  const fatal = (error: unknown): never => {
+    throw new MigrationError(
+      "connection",
+      `Could not read the migration connection's identity: ${
+        isServerError(error) ? describeSqlError(error) : "the connection failed or did not respond"
+      }`,
+    );
+  };
 
   const probe = await probeApplicationIdentity(config, options.createProbeClient, options.logger, {
     queryMillis,

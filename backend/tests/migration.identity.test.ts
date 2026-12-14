@@ -30,8 +30,8 @@ const production = (overrides: Partial<MigrationConfig> = {}) =>
   config({ isProduction: true, expectedDatabaseId: DATABASE_ID, ...overrides });
 
 const identity = (overrides: Partial<ConnectionIdentity> = {}): ConnectionIdentity => ({
-  loginRole: "migrator",
-  effectiveRole: "migrator",
+  loginRole: "hfa_migrations",
+  effectiveRole: "hfa_migrations",
   database: "hfa_test",
   cluster: "7400000000000000001",
   marker: { state: "present", value: DATABASE_ID },
@@ -156,8 +156,8 @@ describe("evaluateTarget (independent of roles)", () => {
 describe("rolesOverlap (session_user and current_user)", () => {
   const app = (loginRole: string, effectiveRole = loginRole) => identity({ loginRole, effectiveRole });
   it.each([
-    ["same login and effective role", identity(), app("migrator"), true],
-    ["app SET ROLE to the migration login", identity(), app("app", "migrator"), true],
+    ["same login and effective role", identity(), app("hfa_migrations"), true],
+    ["app SET ROLE to the migration login", identity(), app("app", "hfa_migrations"), true],
     ["migration SET ROLE to the app login", identity({ effectiveRole: "app" }), app("app"), true],
     ["app login equals the migration effective role", identity({ loginRole: "admin", effectiveRole: "app" }), app("app", "x"), true],
     ["different on both", identity(), app("app"), false],
@@ -171,7 +171,14 @@ describe("decideIdentity", () => {
 
   it("production passes only a verified target with separate roles", () => {
     const result = decideIdentity({ isProduction: true, probe: { state: "verified", identity: identity() }, target: same, role: "separate" });
-    expect(result).toEqual({ target: "same", role: "separate", targetReasons: [], warnings: [], refusal: undefined });
+    expect(result).toEqual({
+      target: "same",
+      role: "separate",
+      targetReasons: [],
+      warnings: [],
+      refusal: undefined,
+      migrationRole: "verified",
+    });
   });
 
   it.each([
@@ -227,7 +234,12 @@ describe("verifyIdentity", () => {
     expect(result.role).toBe("separate");
     expect(app.ended).toBe(true);
     // Membership checked with the app's login/effective and the migration's login/effective roles.
-    expect(migration.queries.find((q) => q.text === IDENTITY_SQL.canSwitch)?.values).toEqual(["app", "app", "migrator", "migrator"]);
+    expect(migration.queries.find((q) => q.text === IDENTITY_SQL.canSwitch)?.values).toEqual([
+      "app",
+      "app",
+      "hfa_migrations",
+      "hfa_migrations",
+    ]);
   });
 
   it("production: the same role is a role_conflict", async () => {
@@ -314,7 +326,7 @@ describe("verifyIdentity", () => {
     app.identity.marker = OTHER_ID;
     app.identity.cluster = "123456789";
     const message = (await verify(migration, app, production())).refusal?.message ?? "";
-    for (const value of ["migrator", "app\"", OTHER_ID, DATABASE_ID, "123456789", "7400000000000000001"]) {
+    for (const value of ["hfa_migrations", "app\"", OTHER_ID, DATABASE_ID, "123456789", "7400000000000000001"]) {
       expect(message).not.toContain(value);
     }
   });
@@ -428,5 +440,88 @@ describe("runner integration of the identity check (fake clients)", () => {
     expect(status.identity.role).toBe("separate");
     expect(texts(migration)).not.toContain(MIGRATION_SQL.tryLock);
     expect(texts(migration)).not.toContain("BEGIN");
+  });
+});
+
+describe("exact migration login role (hfa_migrations)", () => {
+  const unrelated = [
+    ["an unrelated privileged login (superuser-style name)", { loginRole: "postgres", effectiveRole: "postgres" }],
+    ["the provider owner role", { loginRole: "provider_owner_role", effectiveRole: "provider_owner_role" }],
+    ["a role that merely differs from hfa_app", { loginRole: "hfa_admin", effectiveRole: "hfa_admin" }],
+    ["hfa_migrations login with SET ROLE to another role", { loginRole: "hfa_migrations", effectiveRole: "postgres" }],
+    ["another login with SET ROLE to hfa_migrations", { loginRole: "postgres", effectiveRole: "hfa_migrations" }],
+  ] as const;
+
+  it.each(unrelated)("production rejects %s before opening the application probe", async (_label, roles) => {
+    const { app } = clients();
+    const migration = new FakeMigrationClient({ ...roles, marker: DATABASE_ID });
+    let probeOpened = false;
+    const result = await verifyIdentity({
+      migrationClient: migration,
+      config: production(),
+      createProbeClient: () => {
+        probeOpened = true;
+        return app;
+      },
+      queryTimeoutMillis: 50,
+      closeTimeoutMillis: 50,
+    });
+
+    expect(result.refusal?.reason).toBe("migration_role_invalid");
+    expect(result.refusal?.message).toBe(
+      "The migration connection must log in as hfa_migrations with no SET ROLE (session_user and current_user both hfa_migrations); it does not. Nothing was changed",
+    );
+    expect(result.migrationRole).toBe("unexpected");
+    expect(probeOpened).toBe(false);
+    expect(texts(migration)).not.toContain(IDENTITY_SQL.canSwitch);
+    // The actual (unrelated) role name is never echoed.
+    expect(result.refusal?.message).not.toContain(roles.loginRole === "hfa_migrations" ? roles.effectiveRole : roles.loginRole);
+  });
+
+  it("production accepts exactly hfa_migrations, and still runs the membership (SET ROLE) check", async () => {
+    const { migration, app } = clients();
+    const result = await verify(migration, app, production());
+    expect(result.refusal).toBeUndefined();
+    expect(result.migrationRole).toBe("verified");
+    expect(texts(migration)).toContain(IDENTITY_SQL.canSwitch);
+  });
+
+  it("production still refuses hfa_migrations when the app login can switch to it", async () => {
+    const { migration, app } = clients();
+    migration.identity.canSwitch = true;
+    const result = await verify(migration, app, production());
+    expect(result.migrationRole).toBe("verified");
+    expect(result.refusal?.reason).toBe("role_conflict");
+  });
+
+  it("production refuses through runMigrations and getMigrationStatus alike, before any lock or history read", async () => {
+    for (const run of [runMigrations, getMigrationStatus]) {
+      const { app } = clients();
+      const migration = new FakeMigrationClient({ loginRole: "postgres", effectiveRole: "postgres", marker: DATABASE_ID });
+      const error = await failure(
+        run({
+          config: production(),
+          migrationsFolder: VALID,
+          createClient: () => migration,
+          createProbeClient: () => app,
+          identityTimeoutMillis: 30,
+          closeTimeoutMillis: 30,
+        }),
+      );
+      expect(error.reason).toBe("migration_role_invalid");
+      expect(texts(migration)).not.toContain(MIGRATION_SQL.tryLock);
+      expect(texts(migration)).not.toContain(MIGRATION_SQL.historyExists);
+      expect(migration.ended).toBe(true);
+      expect(app.connectCalls).toBe(0);
+    }
+  });
+
+  it("development continues with an unexpected migration role, with a warning", async () => {
+    const migration = new FakeMigrationClient({ loginRole: "provider_owner_role", effectiveRole: "provider_owner_role" });
+    const app = new FakeMigrationClient({ loginRole: "app", effectiveRole: "app" });
+    const result = await verify(migration, app, config());
+    expect(result.refusal).toBeUndefined();
+    expect(result.migrationRole).toBe("unexpected");
+    expect(result.warnings[0]).toBe(WARNINGS.migrationRole);
   });
 });
